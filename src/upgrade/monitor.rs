@@ -192,7 +192,7 @@ impl UpgradeMonitor {
 
         // Try the shared disk cache first (lock-free fast path)
         if let Some(ref cache) = self.release_cache {
-            if let Some(cached) = cache.read_if_valid(&manifest_keys) {
+            if let Some(cached) = cache.read_if_valid(&manifest_keys, self.platform) {
                 info!("Using cached release info ({} manifests)", cached.len());
                 return Ok(self.select(&cached));
             }
@@ -201,10 +201,12 @@ impl UpgradeMonitor {
             // node actually fetches the manifest while the rest wait.
             let cache_clone = cache.clone();
             let keys_clone = manifest_keys.clone();
-            let (lock_guard, rechecked) =
-                tokio::task::spawn_blocking(move || cache_clone.lock_and_recheck(&keys_clone))
-                    .await
-                    .map_err(|e| Error::Upgrade(format!("Cache lock task failed: {e}")))??;
+            let platform = self.platform;
+            let (lock_guard, rechecked) = tokio::task::spawn_blocking(move || {
+                cache_clone.lock_and_recheck(&keys_clone, platform)
+            })
+            .await
+            .map_err(|e| Error::Upgrade(format!("Cache lock task failed: {e}")))??;
 
             if let Some(cached) = rechecked {
                 info!(
@@ -217,10 +219,11 @@ impl UpgradeMonitor {
             info!("No valid cache under lock, fetching release manifest");
 
             // Fetch while holding the lock
-            let manifests = self.fetch_manifests(&manifest_keys).await?;
+            let (manifests, bodies) = self.fetch_manifests(&manifest_keys).await?;
 
-            // Write fresh results under the lock for other nodes
-            if let Err(e) = cache.write_under_lock(lock_guard, &manifest_keys, &manifests) {
+            // Write the fetched bodies, with every platform's entry, under
+            // the lock for other nodes
+            if let Err(e) = cache.write_under_lock(lock_guard, &manifest_keys, &bodies) {
                 warn!("Failed to write release cache: {e}");
             }
 
@@ -228,7 +231,7 @@ impl UpgradeMonitor {
         }
 
         // No cache configured — fetch directly
-        let manifests = self.fetch_manifests(&manifest_keys).await?;
+        let (manifests, _) = self.fetch_manifests(&manifest_keys).await?;
         Ok(self.select(&manifests))
     }
 
@@ -330,8 +333,15 @@ impl UpgradeMonitor {
 
     /// Fetch and validate every manifest key, each from the first source
     /// that serves an acceptable copy.
-    async fn fetch_manifests(&self, manifest_keys: &[String]) -> Result<Vec<ReleaseManifest>> {
+    ///
+    /// Returns the manifests parsed for this node's platform, and alongside
+    /// them each body as fetched, which is what the shared cache stores.
+    async fn fetch_manifests(
+        &self,
+        manifest_keys: &[String],
+    ) -> Result<(Vec<ReleaseManifest>, Vec<String>)> {
         let mut manifests = Vec::with_capacity(manifest_keys.len());
+        let mut bodies = Vec::with_capacity(manifest_keys.len());
         for key in manifest_keys {
             debug!("Checking for updates: {key}");
             let platform = self.platform;
@@ -341,7 +351,13 @@ impl UpgradeMonitor {
                 key,
                 UpgradeFetch::Manifest,
                 MAX_MANIFEST_BYTES,
-                |body| manifest::parse_manifest(body, platform),
+                |body| {
+                    let manifest = manifest::parse_manifest(body, platform)?;
+                    // A body that parsed as JSON is valid UTF-8.
+                    let text = String::from_utf8(body.to_vec())
+                        .map_err(|e| format!("manifest is not UTF-8: {e}"))?;
+                    Ok((manifest, text))
+                },
             )
             .await
             .map_err(|reasons| {
@@ -350,9 +366,10 @@ impl UpgradeMonitor {
                     reasons.join("; ")
                 ))
             })?;
-            manifests.push(manifest);
+            manifests.push(manifest.0);
+            bodies.push(manifest.1);
         }
-        Ok(manifests)
+        Ok((manifests, bodies))
     }
 
     /// Get the remaining time until this node should upgrade.
@@ -903,6 +920,13 @@ mod tests {
         wrong_product["product"] = "ant-client".into();
         let mut oversize = good_manifest().into_bytes();
         oversize.resize(MAX_MANIFEST_BYTES + 1, b' ');
+        let mut query_key: serde_json::Value = serde_json::from_str(&good_manifest()).unwrap();
+        query_key["platforms"]["linux-x64"]["key"] =
+            "ant-node/1.1.0/ant-node-cli-linux-x64.tar.gz?x=1".into();
+        let mut encoded_sig_key: serde_json::Value =
+            serde_json::from_str(&good_manifest()).unwrap();
+        encoded_sig_key["platforms"]["linux-x64"]["signature_key"] =
+            "ant-node/%2e%2e/evil.sig".into();
 
         let cases: Vec<(&str, PrimaryResponse)> = vec![
             ("connection error", None),
@@ -918,6 +942,14 @@ mod tests {
                 Some((200, schema_2.to_string().into_bytes())),
             ),
             ("body over 1 MiB", Some((200, oversize))),
+            (
+                "key with a query",
+                Some((200, query_key.to_string().into_bytes())),
+            ),
+            (
+                "signature_key with encoded traversal",
+                Some((200, encoded_sig_key.to_string().into_bytes())),
+            ),
         ];
 
         for (name, primary_response) in cases {
@@ -985,6 +1017,62 @@ mod tests {
         assert!(!dir.path().join("release-manifest.json").exists());
     }
 
+    /// Two monitors built for different platforms share one cache directory, as an `x86_64` and
+    /// an `aarch64` build can on one Mac. The second reads the cache the first wrote and still
+    /// selects its own platform's archive.
+    #[tokio::test]
+    async fn monitors_for_two_platforms_sharing_a_cache_each_select_their_own_archive() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let primary = TestServer::start().await;
+        let mut body: serde_json::Value = serde_json::from_str(&good_manifest()).unwrap();
+        body["platforms"]["macos-arm64"] = serde_json::json!({
+            "key": "ant-node/1.1.0/ant-node-cli-macos-arm64.tar.gz",
+            "size": 11,
+            "sha256": SHA,
+            "signature_key": "ant-node/1.1.0/ant-node-cli-macos-arm64.tar.gz.sig",
+        });
+        primary.serve(KEY, body.to_string());
+
+        let monitor = |platform| {
+            UpgradeMonitor::with_sources(
+                UpgradeChannel::Stable,
+                Version::new(1, 0, 0),
+                vec![primary.base()],
+                Some(platform),
+            )
+            .with_release_cache(ReleaseCache::new(
+                dir.path().to_path_buf(),
+                Duration::from_hours(1),
+            ))
+        };
+
+        let x64 = monitor("linux-x64")
+            .check_for_updates()
+            .await
+            .unwrap()
+            .unwrap();
+        let arm = monitor("macos-arm64")
+            .check_for_updates()
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            primary.hits(),
+            1,
+            "the second monitor must read the shared cache"
+        );
+        assert_eq!(
+            x64.archive_key,
+            "ant-node/1.1.0/ant-node-cli-linux-x64.tar.gz"
+        );
+        assert_eq!(
+            arm.archive_key,
+            "ant-node/1.1.0/ant-node-cli-macos-arm64.tar.gz"
+        );
+        assert_eq!(arm.size, 11);
+    }
+
     /// A fresh cache is used without contacting any source; a fetched manifest is cached.
     #[tokio::test]
     async fn manifest_is_cached_and_reused() {
@@ -1003,7 +1091,9 @@ mod tests {
             1,
             "the second check must come from the cache"
         );
-        assert!(cache.read_if_valid(&[KEY.to_string()]).is_some());
+        assert!(cache
+            .read_if_valid(&[KEY.to_string()], Some("linux-x64"))
+            .is_some());
     }
 
     #[tokio::test]

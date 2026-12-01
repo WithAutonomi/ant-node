@@ -155,6 +155,15 @@ pub fn validate_entry(mut entry: PlatformEntry) -> std::result::Result<PlatformE
 
 /// Check that a key is a plain path relative to the origin root.
 ///
+/// A key is joined straight onto an origin's base URL, so it must mean the
+/// same thing as a URL path as it does as an object key. Each `/`-separated
+/// segment may use only ASCII letters, digits and `.`, `_`, `-`, `+`, `~`,
+/// none of which URL parsing treats specially. That excludes `?` and `#`
+/// (which would start a query or fragment), `%` (which would let an encoded
+/// `..` be normalised into traversal), `:`, whitespace and backslashes.
+/// Empty, `.` and `..` segments are rejected too, since URL parsing collapses
+/// them.
+///
 /// No prefix is required: test builds read manifests whose keys start with
 /// `staging/` rather than `ant-node/`.
 fn validate_key(key: &str) -> std::result::Result<(), String> {
@@ -170,8 +179,19 @@ fn validate_key(key: &str) -> std::result::Result<(), String> {
     if key.contains('\\') {
         return Err("contains a backslash".to_string());
     }
-    if key.split('/').any(|segment| segment == "..") {
-        return Err("has a '..' segment".to_string());
+    for segment in key.split('/') {
+        match segment {
+            ".." => return Err("has a '..' segment".to_string()),
+            "." => return Err("has a '.' segment".to_string()),
+            "" => return Err("has an empty segment".to_string()),
+            _ => {}
+        }
+    }
+    if let Some(c) = key
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '~')))
+    {
+        return Err(format!("contains {c:?}, which is not allowed in a key"));
     }
     Ok(())
 }
@@ -244,29 +264,67 @@ pub mod tests {
         assert!(parse_manifest(body.as_bytes(), Some("linux-x64")).is_ok());
     }
 
+    /// Bad keys, each with a word its rejection reason must contain.
+    const BAD_KEYS: &[(&str, &str)] = &[
+        ("https://evil.example/a.tar.gz", "scheme"),
+        ("file://a.tar.gz", "scheme"),
+        ("/ant-node/a.tar.gz", "starts with"),
+        ("ant-node/../a.tar.gz", ".."),
+        ("..", ".."),
+        ("ant-node/./a.tar.gz", "'.' segment"),
+        ("ant-node//a.tar.gz", "empty segment"),
+        ("ant-node/", "empty segment"),
+        ("ant-node\\a.tar.gz", "backslash"),
+        ("", "empty"),
+        // URL syntax that would change which object is requested.
+        ("ant-node/a.tar.gz?x=1", "'?'"),
+        ("ant-node/a.tar.gz#frag", "'#'"),
+        ("ant-node/%2e%2e/a.tar.gz", "'%'"),
+        ("ant-node/%2E%2E/a.tar.gz", "'%'"),
+        ("ant-node%2Fa.tar.gz", "'%'"),
+        ("ant-node/a b.tar.gz", "' '"),
+        ("c:/a.tar.gz", "':'"),
+        ("ant-node/a.tar.gz\n", "'\\n'"),
+    ];
+
     #[test]
-    fn each_key_rule_rejects_its_bad_input() {
-        for (key, why) in [
-            ("https://evil.example/a.tar.gz", "scheme"),
-            ("file://a.tar.gz", "scheme"),
-            ("/ant-node/a.tar.gz", "starts with"),
-            ("ant-node/../a.tar.gz", ".."),
-            ("..", ".."),
-            ("ant-node\\a.tar.gz", "backslash"),
-            ("", "empty"),
-        ] {
+    fn each_key_rule_rejects_its_bad_key() {
+        for (key, why) in BAD_KEYS {
             let err = parse_manifest(with_key(key).as_bytes(), Some("linux-x64")).unwrap_err();
+            assert!(err.contains("key"), "key {key:?}: {err}");
             assert!(err.contains(why), "key {key:?}: {err}");
         }
     }
 
     #[test]
-    fn a_bad_signature_key_is_rejected() {
-        let mut v: serde_json::Value =
-            serde_json::from_str(&with_key("ant-node/a.tar.gz")).unwrap();
-        v["platforms"]["linux-x64"]["signature_key"] = "/abs.sig".into();
-        let err = parse_manifest(v.to_string().as_bytes(), Some("linux-x64")).unwrap_err();
-        assert!(err.contains("signature_key"), "{err}");
+    fn each_key_rule_rejects_its_bad_signature_key() {
+        for (key, why) in BAD_KEYS {
+            let mut v: serde_json::Value =
+                serde_json::from_str(&with_key("ant-node/a.tar.gz")).unwrap();
+            v["platforms"]["linux-x64"]["signature_key"] = (*key).into();
+            let err = parse_manifest(v.to_string().as_bytes(), Some("linux-x64")).unwrap_err();
+            assert!(
+                err.contains("signature_key"),
+                "signature_key {key:?}: {err}"
+            );
+            assert!(err.contains(why), "signature_key {key:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn real_key_shapes_are_accepted() {
+        for key in [
+            "ant-node/0.24.0/ant-node-cli-linux-x64.tar.gz",
+            "ant-node/0.24.0/ant-node-cli-windows-x64.zip",
+            "ant-node/0.25.0-beta.1/ant-node-cli-macos-arm64.tar.gz",
+            "ant-node/0.25.0+build.7/ant-node-cli_linux~x64.tar.gz",
+            "staging/ant-node/0.24.0/ant-node-cli-linux-x64.tar.gz",
+        ] {
+            assert!(
+                parse_manifest(with_key(key).as_bytes(), Some("linux-x64")).is_ok(),
+                "{key}"
+            );
+        }
     }
 
     #[test]

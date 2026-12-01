@@ -75,8 +75,12 @@ the two manifests are never compared.
 worker, does not exist on Spaces, and will be removed. A manifest is accepted only if its body is
 at most 1 MiB of JSON, `schema_version` is 1, `product` is `ant-node`, `version` is semver, and,
 if it has an entry for this platform, that entry has `key`, `size`, a 64-hex-character `sha256`
-and `signature_key`, with both keys plain relative paths (no scheme, no leading `/`, no `..`
-segment, no backslash; no prefix is required, so test builds can use `staging/`). A valid
+and `signature_key`, with both keys plain relative paths. A key is joined straight onto the
+origin's base URL, so it must mean the same as a URL path as it does as an object key: each
+`/`-separated segment may use only ASCII letters, digits and `.`, `_`, `-`, `+`, `~`, and empty,
+`.` and `..` segments are rejected. That rules out a scheme, a leading `/`, a backslash, and the
+URL syntax that would change which object is requested: `?`, `#`, and `%` (so no encoded
+traversal). No prefix is required, so test builds can use `staging/`. A valid
 manifest with no entry for this platform is not a failure; it offers no upgrade. The platform
 mapping is exact (`linux-x64`, `linux-arm64`, `macos-x64`, `macos-arm64`, `windows-x64`), and
 any other platform never upgrades.
@@ -90,22 +94,27 @@ channel selection no longer being semver-on-tag: selection is now semver on the 
 **Verification order.**
 
 1. The archive's length and SHA-256 must match the manifest. A mismatch fails that source.
-2. The signature must be exactly `SIGNATURE_SIZE` bytes. Anything else fails that source.
-3. The ML-DSA-65 signature over the archive must verify against the embedded key. This is the
-   authoritative gate.
-4. After extraction, the binary is run with `--version` and must report exactly the manifest's
+2. The signature must be exactly `SIGNATURE_SIZE` bytes, and the ML-DSA-65 signature must verify
+   over the accepted archive against the embedded key. Either failure fails that source, so a
+   correctly sized but invalid or stale signature on the primary falls back to the fallback's.
+   ML-DSA verification is the authoritative gate; if no source has a signature that verifies, the
+   upgrade is refused.
+3. After extraction, the binary is run with `--version` and must report exactly the manifest's
    version, or the upgrade is refused with `Version mismatch: manifest claims X but the binary
    reports Y`.
 
 **Version binding.** The signature covers the archive but not a version, so without step 4 a
-validly signed archive of one release could be served under another release's name. The check
-runs on every path that yields an extracted binary, including both binary-cache hits. On the
-download path it runs before the archive is stored in the binary cache, so a mislabelled archive
-is never cached; a cache hit that fails it falls through to a fresh download.
+validly signed archive of one release could be served under another release's name. This check
+(step 3) runs on every path that yields an extracted binary, including both binary-cache hits. On
+the download path it runs before the archive is stored in the binary cache, so a mislabelled
+archive is never cached; a cache hit that fails it falls through to a fresh download.
 
-**Disk cache.** The shared release cache stores the validated manifests in
-`release-manifest.json`, locked by `release-manifest.lock`, keyed by the manifest keys it was
-fetched for. Older nodes use `releases.json` and `releases.lock` in the same directory during a
+**Disk cache.** The shared release cache stores each validated manifest's body as fetched, with
+every platform's entry, in `release-manifest.json`, locked by `release-manifest.lock`, keyed by
+the manifest keys it was fetched for. Every read re-parses and re-validates the bodies for the
+reader's own platform. The cache directory is shared by every ant-node process of the user, which
+can include builds for different platforms on one host (`x86_64` and `aarch64` under Rosetta), so
+nothing platform-specific is cached. Older nodes use `releases.json` and `releases.lock` in the same directory during a
 rollout; the new cache never reads or writes them.
 
 **The beta seam.** The beta channel keeps its flag and ADR-0010's rules, but there is no beta
@@ -154,9 +163,11 @@ both manifests.
 
 - Unit tests run the fetch code against a local listener: primary success without touching the
   fallback; fallback after a connection error, 404, 403, invalid JSON, wrong product,
-  `schema_version` 2 and an oversize body; both sources failing; archive size and hash
-  mismatches; signature length mismatch; a manifest from one origin with an archive from the
-  other; and a version mismatch that is refused and never cached.
+  `schema_version` 2, an oversize body and a bad key; both sources failing; archive size and hash
+  mismatches; signature length mismatch; a correctly sized signature that does not verify, end
+  to end with a valid fallback and with both invalid; a manifest from one origin with an archive
+  from the other; two platforms sharing one cache; and a version mismatch that is refused and
+  never cached.
 - Every ADR-0010 selection test passes, adapted to manifests, with the same expectations.
 - `grep -rni github src/upgrade src/config.rs src/node.rs config/production.toml` finds nothing
   about the upgrade path.

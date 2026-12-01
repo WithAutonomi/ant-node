@@ -11,12 +11,18 @@
 //! `releases.json` and `releases.lock` in the same directory; during a
 //! rollout old and new nodes share the directory, so this cache never reads
 //! or writes those files.
+//!
+//! The cache holds each manifest's body exactly as fetched, with every
+//! platform's entry, and every read re-parses it for the reader's own
+//! platform. Processes built for different platforms (an `x86_64` and an
+//! `aarch64` build on one Mac under Rosetta, say) share the directory, so
+//! nothing platform-specific may be cached: one would otherwise pick up the
+//! other's archive.
 
 use crate::error::{Error, Result};
 use crate::logging::debug;
-use crate::upgrade::manifest::{validate_entry, PlatformEntry, ReleaseManifest};
+use crate::upgrade::manifest::{parse_manifest, ReleaseManifest};
 use fs2::FileExt;
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
@@ -46,37 +52,8 @@ struct CachedManifests {
     manifest_keys: Vec<String>,
     /// When the manifests were fetched (seconds since UNIX epoch).
     fetched_at_epoch_secs: u64,
-    /// The cached manifests.
-    manifests: Vec<CachedManifest>,
-}
-
-/// Serialized form of a [`ReleaseManifest`].
-#[derive(Serialize, Deserialize)]
-struct CachedManifest {
-    version: String,
-    platform: Option<PlatformEntry>,
-}
-
-impl From<&ReleaseManifest> for CachedManifest {
-    fn from(m: &ReleaseManifest) -> Self {
-        Self {
-            version: m.version.to_string(),
-            platform: m.platform.clone(),
-        }
-    }
-}
-
-impl CachedManifest {
-    /// Re-validate on the way out, so a damaged entry is a miss rather than
-    /// an unchecked key.
-    fn into_manifest(self) -> Option<ReleaseManifest> {
-        let version = Version::parse(&self.version).ok()?;
-        let platform = match self.platform {
-            Some(entry) => Some(validate_entry(entry).ok()?),
-            None => None,
-        };
-        Some(ReleaseManifest { version, platform })
-    }
+    /// Each manifest's body as fetched, one per key, in key order.
+    manifests: Vec<String>,
 }
 
 impl ReleaseCache {
@@ -86,12 +63,17 @@ impl ReleaseCache {
         Self { cache_dir, ttl }
     }
 
-    /// Return the cached manifests if the cache file exists, was fetched for
-    /// the same manifest keys, and has not expired. Returns `None` on any
-    /// error (missing, corrupted, expired, other keys); callers should fall
-    /// back to the network in that case.
+    /// Return the cached manifests, parsed and validated for `platform`, if
+    /// the cache file exists, was fetched for the same manifest keys, has
+    /// not expired, and every body still passes validation. Returns `None`
+    /// otherwise (missing, corrupted, expired, other keys, invalid body);
+    /// callers should fall back to the network in that case.
     #[must_use]
-    pub fn read_if_valid(&self, manifest_keys: &[String]) -> Option<Vec<ReleaseManifest>> {
+    pub fn read_if_valid(
+        &self,
+        manifest_keys: &[String],
+        platform: Option<&str>,
+    ) -> Option<Vec<ReleaseManifest>> {
         let data = fs::read_to_string(self.cache_file()).ok()?;
         let cached: CachedManifests = serde_json::from_str(&data).ok()?;
 
@@ -114,10 +96,15 @@ impl ReleaseCache {
             return None;
         }
 
+        if cached.manifests.len() != manifest_keys.len() {
+            debug!("Release cache holds the wrong number of manifests");
+            return None;
+        }
+
         cached
             .manifests
-            .into_iter()
-            .map(CachedManifest::into_manifest)
+            .iter()
+            .map(|body| parse_manifest(body.as_bytes(), platform).ok())
             .collect()
     }
 
@@ -140,14 +127,18 @@ impl ReleaseCache {
     pub fn lock_and_recheck(
         &self,
         manifest_keys: &[String],
+        platform: Option<&str>,
     ) -> Result<(ReleaseCacheLockGuard, Option<Vec<ReleaseManifest>>)> {
         let lock = self.lock()?;
-        let cached = self.read_if_valid(manifest_keys);
+        let cached = self.read_if_valid(manifest_keys, platform);
         Ok((ReleaseCacheLockGuard { _file: lock }, cached))
     }
 
-    /// Write manifests to the cache, using an exclusive file lock to
+    /// Write manifest bodies to the cache, using an exclusive file lock to
     /// coordinate with other nodes on the same machine.
+    ///
+    /// `bodies` are the manifests exactly as fetched, one per key in
+    /// `manifest_keys`, each of which has already passed validation.
     ///
     /// The write is atomic: data goes to a temp file first, then is renamed
     /// over the cache file.
@@ -156,9 +147,9 @@ impl ReleaseCache {
     ///
     /// Returns an error if the lock cannot be acquired or the file cannot be
     /// written.
-    pub fn write(&self, manifest_keys: &[String], manifests: &[ReleaseManifest]) -> Result<()> {
+    pub fn write(&self, manifest_keys: &[String], bodies: &[String]) -> Result<()> {
         let lock = self.lock()?;
-        let result = self.write_inner(manifest_keys, manifests);
+        let result = self.write_inner(manifest_keys, bodies);
         drop(lock); // Dropping the file releases the exclusive lock
         result
     }
@@ -174,9 +165,9 @@ impl ReleaseCache {
         &self,
         _guard: ReleaseCacheLockGuard,
         manifest_keys: &[String],
-        manifests: &[ReleaseManifest],
+        bodies: &[String],
     ) -> Result<()> {
-        self.write_inner(manifest_keys, manifests)
+        self.write_inner(manifest_keys, bodies)
     }
 
     // -- private helpers -----------------------------------------------------
@@ -189,7 +180,7 @@ impl ReleaseCache {
         Ok(lock)
     }
 
-    fn write_inner(&self, manifest_keys: &[String], manifests: &[ReleaseManifest]) -> Result<()> {
+    fn write_inner(&self, manifest_keys: &[String], bodies: &[String]) -> Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| Error::Upgrade(format!("System clock error: {e}")))?
@@ -198,7 +189,7 @@ impl ReleaseCache {
         let cached = CachedManifests {
             manifest_keys: manifest_keys.to_vec(),
             fetched_at_epoch_secs: now,
-            manifests: manifests.iter().map(CachedManifest::from).collect(),
+            manifests: bodies.to_vec(),
         };
 
         let json = serde_json::to_string(&cached)
@@ -216,7 +207,7 @@ impl ReleaseCache {
         let _ = fs::remove_file(&cache_file);
         fs::rename(&tmp_path, &cache_file)?;
 
-        debug!("Wrote release cache ({} manifests)", manifests.len());
+        debug!("Wrote release cache ({} manifests)", bodies.len());
         Ok(())
     }
 
@@ -244,98 +235,164 @@ pub struct ReleaseCacheLockGuard {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::upgrade::manifest::tests::SHA;
+    use crate::upgrade::manifest::PlatformEntry;
+    use semver::Version;
     use tempfile::TempDir;
 
     fn keys() -> Vec<String> {
         vec!["ant-node/manifest.json".to_string()]
     }
 
-    fn sample_manifests() -> Vec<ReleaseManifest> {
-        vec![
-            ReleaseManifest {
-                version: Version::new(1, 2, 0),
-                platform: Some(PlatformEntry {
-                    key: "ant-node/1.2.0/ant-node-cli-linux-x64.tar.gz".to_string(),
-                    size: 42,
-                    sha256: "ab".repeat(32),
-                    signature_key: "ant-node/1.2.0/ant-node-cli-linux-x64.tar.gz.sig".to_string(),
-                }),
-            },
-            ReleaseManifest {
-                version: Version::parse("1.3.0-beta.1").unwrap(),
-                platform: None,
-            },
-        ]
+    /// A manifest body with one entry for `linux-x64` and one for `macos-x64`.
+    fn body() -> String {
+        serde_json::json!({
+            "schema_version": 1,
+            "product": "ant-node",
+            "version": "1.2.0",
+            "platforms": {
+                "linux-x64": {
+                    "key": "ant-node/1.2.0/ant-node-cli-linux-x64.tar.gz",
+                    "size": 42,
+                    "sha256": SHA,
+                    "signature_key": "ant-node/1.2.0/ant-node-cli-linux-x64.tar.gz.sig",
+                },
+                "macos-x64": {
+                    "key": "ant-node/1.2.0/ant-node-cli-macos-x64.tar.gz",
+                    "size": 43,
+                    "sha256": SHA,
+                    "signature_key": "ant-node/1.2.0/ant-node-cli-macos-x64.tar.gz.sig",
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn bodies() -> Vec<String> {
+        vec![body()]
+    }
+
+    fn entry_for(platform: &str, size: u64) -> PlatformEntry {
+        PlatformEntry {
+            key: format!("ant-node/1.2.0/ant-node-cli-{platform}.tar.gz"),
+            size,
+            sha256: SHA.to_string(),
+            signature_key: format!("ant-node/1.2.0/ant-node-cli-{platform}.tar.gz.sig"),
+        }
+    }
+
+    fn cache_in(tmp: &TempDir, ttl: Duration) -> ReleaseCache {
+        ReleaseCache::new(tmp.path().to_path_buf(), ttl)
     }
 
     #[test]
     fn test_write_read_roundtrip() {
         let tmp = TempDir::new().unwrap();
-        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
+        let cache = cache_in(&tmp, Duration::from_mins(5));
 
-        cache.write(&keys(), &sample_manifests()).unwrap();
+        cache.write(&keys(), &bodies()).unwrap();
 
-        let loaded = cache.read_if_valid(&keys()).unwrap();
-        assert_eq!(loaded, sample_manifests());
+        let loaded = cache.read_if_valid(&keys(), Some("linux-x64")).unwrap();
+        assert_eq!(
+            loaded,
+            vec![ReleaseManifest {
+                version: Version::new(1, 2, 0),
+                platform: Some(entry_for("linux-x64", 42)),
+            }]
+        );
         assert!(tmp.path().join("release-manifest.json").exists());
         assert!(tmp.path().join("release-manifest.lock").exists());
+    }
+
+    /// Two processes built for different platforms share one cache
+    /// directory. Each must get its own platform's entry from the cache the
+    /// other wrote, never the writer's.
+    #[test]
+    fn test_two_platforms_sharing_one_cache_each_get_their_own_entry() {
+        let tmp = TempDir::new().unwrap();
+        let linux = cache_in(&tmp, Duration::from_mins(5));
+        let macos = cache_in(&tmp, Duration::from_mins(5));
+
+        // The linux process fetched and wrote the cache.
+        let (guard, cached) = linux.lock_and_recheck(&keys(), Some("linux-x64")).unwrap();
+        assert!(cached.is_none());
+        linux.write_under_lock(guard, &keys(), &bodies()).unwrap();
+
+        // The macOS process reads it and gets the macOS archive.
+        let mac = macos.read_if_valid(&keys(), Some("macos-x64")).unwrap();
+        assert_eq!(mac[0].platform, Some(entry_for("macos-x64", 43)));
+
+        let lin = linux.read_if_valid(&keys(), Some("linux-x64")).unwrap();
+        assert_eq!(lin[0].platform, Some(entry_for("linux-x64", 42)));
+
+        // A platform with no entry gets a valid manifest offering nothing.
+        let arm = macos.read_if_valid(&keys(), Some("linux-arm64")).unwrap();
+        assert_eq!(arm[0].platform, None);
     }
 
     #[test]
     fn test_ttl_expiry_returns_none() {
         let tmp = TempDir::new().unwrap();
         // TTL of 0 seconds — anything written is immediately expired
-        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_secs(0));
+        let cache = cache_in(&tmp, Duration::from_secs(0));
 
-        cache.write(&keys(), &sample_manifests()).unwrap();
+        cache.write(&keys(), &bodies()).unwrap();
 
-        assert!(cache.read_if_valid(&keys()).is_none());
+        assert!(cache.read_if_valid(&keys(), Some("linux-x64")).is_none());
     }
 
     #[test]
     fn test_key_mismatch_returns_none() {
         let tmp = TempDir::new().unwrap();
-        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
+        let cache = cache_in(&tmp, Duration::from_mins(5));
 
-        cache.write(&keys(), &sample_manifests()).unwrap();
+        cache.write(&keys(), &bodies()).unwrap();
 
         assert!(cache
-            .read_if_valid(&["staging/ant-node/manifest.json".to_string()])
+            .read_if_valid(
+                &["staging/ant-node/manifest.json".to_string()],
+                Some("linux-x64")
+            )
             .is_none());
     }
 
     #[test]
     fn test_corrupted_file_returns_none() {
         let tmp = TempDir::new().unwrap();
-        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
+        let cache = cache_in(&tmp, Duration::from_mins(5));
 
         fs::write(cache.cache_file(), "not valid json!!!").unwrap();
 
-        assert!(cache.read_if_valid(&keys()).is_none());
+        assert!(cache.read_if_valid(&keys(), Some("linux-x64")).is_none());
     }
 
+    /// A cached body that no longer passes validation is a miss, not an
+    /// unchecked key.
     #[test]
-    fn test_damaged_entry_returns_none() {
+    fn test_damaged_body_returns_none() {
         let tmp = TempDir::new().unwrap();
-        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
-        cache.write(&keys(), &sample_manifests()).unwrap();
+        let cache = cache_in(&tmp, Duration::from_mins(5));
+        cache.write(&keys(), &bodies()).unwrap();
 
         let data = fs::read_to_string(cache.cache_file()).unwrap();
         fs::write(
             cache.cache_file(),
-            data.replace("ant-node/1.2.0/ant-node-cli", "/abs/ant-node-cli"),
+            data.replace(
+                "ant-node/1.2.0/ant-node-cli-linux",
+                "/abs/ant-node-cli-linux",
+            ),
         )
         .unwrap();
 
-        assert!(cache.read_if_valid(&keys()).is_none());
+        assert!(cache.read_if_valid(&keys(), Some("linux-x64")).is_none());
     }
 
     #[test]
     fn test_missing_file_returns_none() {
         let tmp = TempDir::new().unwrap();
-        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
+        let cache = cache_in(&tmp, Duration::from_mins(5));
 
-        assert!(cache.read_if_valid(&keys()).is_none());
+        assert!(cache.read_if_valid(&keys(), Some("linux-x64")).is_none());
     }
 
     /// Old and new nodes share the cache directory during a rollout. The old
@@ -347,14 +404,12 @@ mod tests {
         fs::write(tmp.path().join("releases.json"), old).unwrap();
         fs::write(tmp.path().join("releases.lock"), "").unwrap();
 
-        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
-        assert!(cache.read_if_valid(&keys()).is_none());
+        let cache = cache_in(&tmp, Duration::from_mins(5));
+        assert!(cache.read_if_valid(&keys(), Some("linux-x64")).is_none());
 
-        let (guard, cached) = cache.lock_and_recheck(&keys()).unwrap();
+        let (guard, cached) = cache.lock_and_recheck(&keys(), Some("linux-x64")).unwrap();
         assert!(cached.is_none());
-        cache
-            .write_under_lock(guard, &keys(), &sample_manifests())
-            .unwrap();
+        cache.write_under_lock(guard, &keys(), &bodies()).unwrap();
 
         assert_eq!(
             fs::read_to_string(tmp.path().join("releases.json")).unwrap(),
@@ -364,6 +419,6 @@ mod tests {
             fs::read_to_string(tmp.path().join("releases.lock")).unwrap(),
             ""
         );
-        assert_eq!(cache.read_if_valid(&keys()).unwrap(), sample_manifests());
+        assert!(cache.read_if_valid(&keys(), Some("linux-x64")).is_some());
     }
 }

@@ -363,9 +363,14 @@ impl AutoApplyUpgrader {
         Ok(())
     }
 
-    /// Download the archive's detached signature from the first source that
-    /// serves exactly `SIGNATURE_SIZE` bytes, and write it to `dest`.
-    async fn fetch_signature(&self, info: &UpgradeInfo, dest: &Path) -> Result<()> {
+    /// Download the archive's detached signature from the first source whose
+    /// copy is exactly `SIGNATURE_SIZE` bytes and verifies over the archive
+    /// at `archive`, and write it to `dest`.
+    ///
+    /// Verifying here, as part of accepting a source, means a correctly sized
+    /// but invalid or stale signature on one origin moves on to the next
+    /// rather than failing the upgrade.
+    async fn fetch_signature(&self, info: &UpgradeInfo, archive: &Path, dest: &Path) -> Result<()> {
         let bytes = sources::fetch_from_sources(
             &self.client,
             &self.sources,
@@ -373,14 +378,15 @@ impl AutoApplyUpgrader {
             UpgradeFetch::Signature,
             SIGNATURE_SIZE,
             |body| {
-                if body.len() == SIGNATURE_SIZE {
-                    Ok(body.to_vec())
-                } else {
-                    Err(format!(
+                if body.len() != SIGNATURE_SIZE {
+                    return Err(format!(
                         "signature is {} bytes, expected {SIGNATURE_SIZE}",
                         body.len()
-                    ))
+                    ));
                 }
+                self.verify_signature(archive, body)
+                    .map_err(|e| format!("signature does not verify: {e}"))?;
+                Ok(body.to_vec())
             },
         )
         .await
@@ -395,11 +401,12 @@ impl AutoApplyUpgrader {
         Ok(())
     }
 
-    /// Verify the archive's ML-DSA signature against the pinned release key.
-    fn verify_signature(&self, archive: &Path, sig: &Path) -> Result<()> {
+    /// Verify an ML-DSA signature over the archive against the pinned
+    /// release key.
+    fn verify_signature(&self, archive: &Path, sig: &[u8]) -> Result<()> {
         self.verify_key.as_ref().map_or_else(
-            || signature::verify_from_file(archive, sig),
-            |key| signature::verify_from_file_with_key(archive, sig, key),
+            || signature::verify_binary_signature(archive, sig),
+            |key| signature::verify_binary_signature_with_key(archive, sig, key),
         )
     }
 
@@ -495,13 +502,12 @@ impl AutoApplyUpgrader {
         info!("Downloading ant-node binary...");
         self.fetch_archive(info, &archive_path).await?;
 
-        // Step 2: Download signature
-        info!("Downloading signature...");
-        self.fetch_signature(info, &sig_path).await?;
-
-        // Step 3: Verify signature on archive BEFORE extraction
-        info!("Verifying ML-DSA signature on archive...");
-        self.verify_signature(&archive_path, &sig_path)?;
+        // Steps 2 and 3: Download the signature and verify it over the
+        // archive BEFORE extraction. Verification is part of accepting a
+        // source, so an invalid signature on one origin falls back to the
+        // next.
+        info!("Downloading signature and verifying ML-DSA signature on archive...");
+        self.fetch_signature(info, &archive_path, &sig_path).await?;
         info!("Archive signature verified successfully");
 
         // Steps 4 and 5: Extract binary from the just-verified archive and
@@ -1213,6 +1219,22 @@ mod tests {
         assert_eq!(primary.hits(), 0);
     }
 
+    /// Write `r`'s archive into a fresh directory, as the download step does
+    /// before the signature is fetched.
+    fn archive_on_disk(r: &Release) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+        fs::write(&path, &r.archive).unwrap();
+        (dir, path)
+    }
+
+    /// A correctly sized signature that does not verify over `r`'s archive:
+    /// a genuine signature over a different archive, as a stale mirror would
+    /// serve.
+    fn stale_signature() -> Vec<u8> {
+        release("1.0.9", "1.0.9").sig
+    }
+
     #[tokio::test]
     async fn signature_primary_fails_and_fallback_succeeds() {
         let r = release("1.1.0", "1.1.0");
@@ -1220,11 +1242,11 @@ mod tests {
         primary.respond(SIG_KEY, 403, "AccessDenied");
         let fallback = TestServer::start().await;
         serve_release(&fallback, &r);
-        let dest = tempfile::tempdir().unwrap();
-        let path = dest.path().join("signature");
+        let (dir, archive) = archive_on_disk(&r);
+        let path = dir.path().join("signature");
 
         upgrader_for(vec![primary.base(), fallback.base()])
-            .fetch_signature(&r.info, &path)
+            .fetch_signature(&r.info, &archive, &path)
             .await
             .unwrap();
 
@@ -1238,16 +1260,97 @@ mod tests {
         primary.serve(SIG_KEY, r.sig[..SIGNATURE_SIZE - 1].to_vec());
         let fallback = TestServer::start().await;
         serve_release(&fallback, &r);
-        let dest = tempfile::tempdir().unwrap();
-        let path = dest.path().join("signature");
+        let (dir, archive) = archive_on_disk(&r);
+        let path = dir.path().join("signature");
 
         upgrader_for(vec![primary.base(), fallback.base()])
-            .fetch_signature(&r.info, &path)
+            .fetch_signature(&r.info, &archive, &path)
             .await
             .unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), r.sig);
         assert_eq!(fallback.hits(), 1);
+    }
+
+    /// A correctly sized signature that does not verify moves on to the next
+    /// source instead of failing the upgrade.
+    #[tokio::test]
+    async fn signature_that_does_not_verify_moves_to_the_next_source() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        primary.serve(SIG_KEY, stale_signature());
+        let fallback = TestServer::start().await;
+        serve_release(&fallback, &r);
+        let (dir, archive) = archive_on_disk(&r);
+        let path = dir.path().join("signature");
+
+        upgrader_for(vec![primary.base(), fallback.base()])
+            .fetch_signature(&r.info, &archive, &path)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), r.sig);
+        assert_eq!(fallback.hits(), 1);
+    }
+
+    /// End to end: an invalid signature on the primary and the authentic one
+    /// on the fallback still upgrades.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_primary_signature_and_valid_fallback_upgrades() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        primary.serve(ARCHIVE_KEY, r.archive.clone());
+        primary.serve(SIG_KEY, stale_signature());
+        let fallback = TestServer::start().await;
+        serve_release(&fallback, &r);
+        let dest = tempfile::tempdir().unwrap();
+
+        let binary = upgrader_for(vec![primary.base(), fallback.base()])
+            .download_verify_extract(&r.info, dest.path(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(on_disk_version(&binary).await, Some(Version::new(1, 1, 0)));
+        assert_eq!(
+            fs::read(dest.path().join("signature")).unwrap(),
+            r.sig,
+            "the fallback's signature must be the one kept"
+        );
+    }
+
+    /// End to end: when no source has a signature that verifies, the upgrade
+    /// is refused, nothing is extracted and nothing is cached.
+    #[tokio::test]
+    async fn both_signatures_invalid_is_refused() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        let fallback = TestServer::start().await;
+        for server in [&primary, &fallback] {
+            server.serve(ARCHIVE_KEY, r.archive.clone());
+            server.serve(SIG_KEY, stale_signature());
+        }
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = BinaryCache::new_with_verify_key(
+            cache_dir.path().to_path_buf(),
+            test_keypair().0.clone(),
+        );
+        let dest = tempfile::tempdir().unwrap();
+
+        let err = upgrader_for(vec![primary.base(), fallback.base()])
+            .download_verify_extract(&r.info, dest.path(), Some(&cache))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains("Release signature unavailable from all sources"),
+            "{err}"
+        );
+        assert_eq!(err.matches("signature does not verify").count(), 2, "{err}");
+        assert!(!dest.path().join("ant-node").exists());
+        assert!(!dest.path().join("signature").exists());
+        assert!(fs::read_dir(cache_dir.path()).unwrap().next().is_none());
     }
 
     /// The manifest comes from one origin and the archive and signature from the other.
