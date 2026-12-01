@@ -2,9 +2,9 @@
 
 @Cargo.toml
 @src/config.rs
+@src/upgrade/sources.rs
 @src/upgrade/monitor.rs
 @src/node.rs
-@.github/workflows/release.yml
 
 I want you to help me prepare for a test of the automatic-upgrades process.
 
@@ -15,26 +15,56 @@ The process has 4 phases:
 * Derive test parameters from the current version
 * Clear previous test artifacts
 * Prepare the current branch for an auto-upgrade test
-* Create a fake beta release branch and trigger the release
+* Create a dummy release and trigger a rehearsal of the release pipeline
 
-The fake release uses a `-beta.N` suffix, not `-rc.N`. The beta upgrade channel accepts a version
-only when its pre-release component is empty or its first identifier is exactly `beta`; release
-candidates are deliberately rejected on every channel, so an `-rc.1` fake release would never be
-picked up by anything.
+A test needs two things: a test build of the node, and a dummy release for it to upgrade to. Nodes
+take upgrades from a release manifest served by two origins: `https://downloads.autonomi.com` (R2)
+first, then `https://autonomi-releases.lon1.digitaloceanspaces.com` (Spaces) if that fails. The
+dummy release is published by a **rehearsal tag**, and the test build is pointed at that rehearsal's
+own manifest. Using the current version `0.24.0` as the example, a test goes like this:
+
+1. The dummy version is the current `Cargo.toml` version with 10 added to the patch number:
+   `0.24.10`. It is a plain final version, with no `-beta` suffix.
+2. A temporary commit on the branch under test compresses the upgrade timings. It also changes
+   `MANIFEST_KEY` in `src/upgrade/sources.rs` from `ant-node/manifest.json` to
+   `staging/ant-node/0.24.10/manifest.json`. The two base URLs in `SOURCES` are not changed.
+3. `saorsa-deploy` builds that branch and deploys the testnet. The nodes run `0.24.0`.
+4. A second commit, on a separate local branch, bumps `Cargo.toml` to `0.24.10`. The tag
+   `rehearsal/v0.24.10` is pushed to GitLab. A rehearsal tag runs the whole release pipeline,
+   including the real ML-DSA signing, and writes everything under `staging/ant-node/0.24.10/` in
+   both buckets. It creates no GitLab Release and publishes nothing to crates.io.
+5. Each test node fetches `staging/ant-node/0.24.10/manifest.json` from
+   `https://downloads.autonomi.com`, and from the Spaces origin if that fails. The keys inside a
+   rehearsal manifest already start with `staging/`, so the archive and signature resolve the same
+   way.
+6. The node verifies the size, SHA-256, ML-DSA signature and reported version, replaces its binary
+   and restarts as `0.24.10`. It then reads the same manifest, sees its own version and stops.
+
+Production nodes never read anything under `staging/`, so the dummy release cannot reach them.
+That is why no upgrade channel is involved: test nodes run on the default `stable` channel.
 
 # Phase 1: Derive Test Parameters
 
-We need to derive all test parameters from the current `Cargo.toml` version.
+We need to derive all test parameters from the current `Cargo.toml` version and the git remotes.
 
 Follow these steps:
 - Read the current version from `Cargo.toml` (the `version` field under `[package]`).
-- Create a `BETA_VERSION` parameter by adding 10 to the current PATCH component and appending a
-  `-beta.1` suffix. For example, if the current version is `0.3.2`, the beta version should be
-  `0.3.12-beta.1`.
-- Create a `TAG_NAME` parameter by prepending `v` to the `BETA_VERSION`. For example:
-  `v0.3.12-beta.1`.
-- Create a `BRANCH_NAME` parameter by taking the version with the bumped patch (without the
-  `-beta.1` suffix) and prepending `beta-`. For example: `beta-0.3.12`.
+- Create a `DUMMY_VERSION` parameter by adding 10 to the current PATCH component. There is no
+  suffix. For example, if the current version is `0.24.0`, the dummy version is `0.24.10`.
+- Create a `TAG_NAME` parameter: `rehearsal/v<DUMMY_VERSION>`. For example: `rehearsal/v0.24.10`.
+- Create a `DUMMY_BRANCH` parameter: `upgrade-test-<DUMMY_VERSION>`. For example:
+  `upgrade-test-0.24.10`. This branch is local only and is never pushed.
+- Create a `MANIFEST_KEY` parameter: `staging/ant-node/<DUMMY_VERSION>/manifest.json`. For example:
+  `staging/ant-node/0.24.10/manifest.json`.
+- Create a `GITLAB_REMOTE` parameter: the name of the git remote whose URL points at `gitlab.com`
+  and `autonomi/ant-node`. Remote names differ between checkouts, so find it with `git remote -v`
+  and match on the URL, not the name. Accept both HTTPS and SSH forms (for example
+  `https://gitlab.com/autonomi/ant-node.git` and `git@gitlab.com:autonomi/ant-node.git`), with or
+  without the `.git` suffix. If no remote matches, stop and tell me; do not guess.
+
+Do not add a numeric suffix to the dummy version the way earlier rehearsal tags did
+(`rehearsal/v0.24.0-1` and so on). The suffix would become part of the release version, and the
+dummy binary would not report it, so every test node would refuse the upgrade.
 
 Print the values you have obtained for these parameters and prompt me to verify them before
 proceeding to the next phase.
@@ -44,32 +74,34 @@ proceeding to the next phase.
 It's possible there was a previous test run that has not been cleaned up. We need to remove any
 artifacts from any previous test.
 
-Follow these steps for the current `BRANCH_NAME` / `TAG_NAME`:
-- If a `BRANCH_NAME` branch exists locally, delete it.
-- If a `BRANCH_NAME` branch exists on the `upstream` remote, delete it.
+Follow these steps for the current `DUMMY_BRANCH` / `TAG_NAME`:
+- If a `DUMMY_BRANCH` branch exists locally, delete it.
 - If a `TAG_NAME` tag exists locally, delete it.
-- If a `TAG_NAME` tag exists on the `upstream` remote, delete it.
-- If a GitHub release exists for `TAG_NAME` on the upstream repository (`WithAutonomi/ant-node`),
-  delete it using `gh release delete TAG_NAME --repo WithAutonomi/ant-node --yes`.
+- If a `TAG_NAME` tag exists on `GITLAB_REMOTE` (check with
+  `git ls-remote --tags GITLAB_REMOTE refs/tags/TAG_NAME`), ask me before deleting it. Once I
+  agree, try `git push GITLAB_REMOTE --delete refs/tags/TAG_NAME` first. Tags on this project are
+  protected, so GitLab may refuse that. If it does, delete the tag through the GitLab API instead,
+  with the tag name URL-encoded (`/` becomes `%2F`):
 
-Earlier runs of this command used release-candidate names, so also clean up the legacy equivalents:
-- The `rc-<bumped version>` branch, locally and on `upstream` (e.g. `rc-0.3.12`).
-- The `v<bumped version>-rc.1` tag, locally and on `upstream` (e.g. `v0.3.12-rc.1`).
-- The GitHub release for that rc tag, if one exists.
+  ```
+  glab api --method DELETE "projects/autonomi%2Fant-node/repository/tags/rehearsal%2Fv<DUMMY_VERSION>"
+  ```
 
 For each step, check if the artifact exists before attempting deletion. Report what was cleaned up.
 
+Objects that a previous run already wrote under `staging/ant-node/<DUMMY_VERSION>/` in the buckets
+are left alone. Do not try to delete them: a new rehearsal with the same tag overwrites them.
+
 # Phase 3: Preparing the Current Branch
 
-For the test, the current branch needs a temporary commit that compresses the upgrade timing so
-that test nodes detect and apply the fake beta release quickly.
+For the test, the current branch needs a temporary commit that compresses the upgrade timing so that
+test nodes detect and apply the dummy release quickly, and that points them at the dummy release's
+manifest.
 
-Note that we do **not** change the default upgrade channel. Cohort nodes opt into beta explicitly
-at launch with `--upgrade-channel beta` (or `ANT_UPGRADE_CHANNEL=beta`), exactly as a real
-community beta node would, so the test exercises the real opt-in path.
-
-The timing parameters are not runtime-configurable, so they have to be compiled in. This means the
-tested binary is a modified build — a known and accepted limitation of a mechanism test.
+The timing parameters and the manifest key are not runtime-configurable, so they have to be compiled
+in. This means the tested binary is a modified build: it checks more often, rolls out faster and
+reads a staging manifest instead of `ant-node/manifest.json`. That is a known and accepted
+limitation of a mechanism test. The two base URLs in `SOURCES` stay exactly as in production.
 
 Follow these steps:
 
@@ -78,46 +110,76 @@ Follow these steps:
   - Rename the `check_interval_hours` field in `UpgradeConfig` (`src/config.rs`) to
     `check_interval_minutes`, keeping the `u64` type.
   - Change `default_check_interval()` to return `20`.
-  - In `UpgradeMonitor::new`, compute the interval as `check_interval_minutes * 60` seconds instead
-    of `check_interval_hours * 3600`.
+  - In `UpgradeMonitor::new` and `UpgradeMonitor::build` (`src/upgrade/monitor.rs`), rename the
+    `check_interval_hours` parameter to `check_interval_minutes` and compute the interval as
+    `check_interval_minutes * 60` seconds instead of `check_interval_hours * 3600`.
   - Update the serde field name and every other reference to `check_interval_hours` in the
-    codebase, including tests.
+    codebase, including `src/node.rs` and tests.
 
 * Change the staged rollout window from 24 hours to 2 hours for the test. Update
   `default_staged_rollout_hours()` in `src/config.rs` to return `2`. This keeps the test duration
   practical (100 nodes over 2 hours ≈ 1 restart/minute) while still validating even distribution.
 
-* Create a chore commit with these changes. The commit message should indicate that these are
-  temporary timing changes for auto-upgrade testing and will be removed after the test. Let me
-  review the commit before proceeding.
+* Point the node at the dummy release's manifest. Change the `MANIFEST_KEY` constant in
+  `src/upgrade/sources.rs` from `"ant-node/manifest.json"` to the value of `MANIFEST_KEY`. Do not
+  touch `SOURCES`.
 
-* Push the change to the `origin` remote (the user's fork). Force pushing is fine if necessary.
+* Adjust any test that asserts the old values (the check interval, the rollout window or the
+  manifest key) so that the crate still compiles and its tests pass. Run `cargo test` to confirm.
 
-# Phase 4: Create Fake Beta Release Branch
+* Create a chore commit with these changes. The commit message should say that these are temporary
+  changes for auto-upgrade testing (compressed timings and a staging manifest key) and will be
+  removed after the test. Let me review the commit before proceeding.
 
-Now we need to create a fake beta release branch that will trigger a GitHub release when the tag is
-pushed.
+* Once I approve, ask me which remote to push the current branch to. Do not assume one. Push the
+  branch there; force pushing is fine if necessary. Then print the remote (name and URL) and the
+  branch name, so I can give them to `saorsa-deploy` to build the testnet.
+
+# Phase 4: Create the Dummy Release
+
+Now we need to create the dummy release and push a rehearsal tag that publishes it.
 
 Follow these steps:
 
-* Create a new branch from the current one called `BRANCH_NAME`.
-* Update the `version` field in `Cargo.toml` to the value of `BETA_VERSION`.
-* Put this change in a commit with the title `chore(release): fake beta release BETA_VERSION` and in
-  the body, indicate that it's a fake beta release for testing automatic upgrades.
+* Create a new local branch called `DUMMY_BRANCH` from the current branch, so the dummy release
+  carries the Phase 3 commit. This matters: after upgrading, a node keeps reading `MANIFEST_KEY`,
+  which only works if the dummy binary was built with the same manifest key.
+* Update the `version` field in `Cargo.toml` to the value of `DUMMY_VERSION`, and refresh
+  `Cargo.lock` to match (for example with `cargo update -p ant-node --offline`, or `cargo check`).
+  The `Cargo.toml` version must equal the version in `TAG_NAME`. The pipeline does not check this
+  on a rehearsal, but the node does: it refuses an upgrade whose binary does not report the
+  manifest's version, so a mismatch makes every test node refuse the dummy release.
+* Put this change in a commit with the title `chore(release): dummy release DUMMY_VERSION` and in
+  the body, say that it exists only for testing automatic upgrades and must never be merged.
 
 Allow me to review the commit, and once I approve:
 
-* Push the branch to the `upstream` remote.
-* Push the tag `TAG_NAME` pointing at the HEAD of this branch to the `upstream` remote. This will
-  trigger the release workflow which builds, signs, and publishes the release as a pre-release on
-  GitHub.
+* Create the tag `TAG_NAME` pointing at the HEAD of `DUMMY_BRANCH`.
+* Push **the tag only** to `GITLAB_REMOTE`: `git push GITLAB_REMOTE refs/tags/TAG_NAME`. Do not push
+  `DUMMY_BRANCH`. The tag starts the rehearsal pipeline, which builds, signs and uploads the dummy
+  release under `staging/ant-node/DUMMY_VERSION/` in both buckets.
 
-After pushing, print a reminder:
-- The release workflow will take several minutes to complete.
-- Once complete, the fake beta release will appear as a pre-release at
-  `https://github.com/WithAutonomi/ant-node/releases`. It will not be marked "Latest".
-- Test nodes must be running with `--upgrade-channel beta` (or `ANT_UPGRADE_CHANNEL=beta`) and the
-  compressed-timing build from Phase 3; they will detect and upgrade to this version within
-  ~20 minutes. Nodes left on the default stable channel will correctly ignore it.
-- After testing, remember to clean up: revert the temporary commit on the current branch, and
-  delete the beta branch/tag/release from upstream.
+After pushing, print a reminder, with every placeholder filled in:
+- The rehearsal pipeline takes a while to complete (it builds every platform and signs the
+  artifacts). Watch it with `glab ci status --branch TAG_NAME --live`, or list it with
+  `glab ci list --ref TAG_NAME`.
+- Once it finishes, both of these must print `200`:
+
+  ```
+  curl -s -o /dev/null -w '%{http_code}\n' https://downloads.autonomi.com/staging/ant-node/DUMMY_VERSION/manifest.json
+  curl -s -o /dev/null -w '%{http_code}\n' https://autonomi-releases.lon1.digitaloceanspaces.com/staging/ant-node/DUMMY_VERSION/manifest.json
+  ```
+
+  Before the manifest exists, the first returns `404` and the second `403`.
+- Test nodes need no channel flag. They run on the default `stable` channel and the Phase 3 build.
+- Until the pipeline has published the manifest, every check on a test node logs
+  `Error during upgrade process: network error: Release manifest unavailable from all sources:`.
+  That is expected, and it stops once the manifest exists.
+- Nodes detect the dummy release within about 20 minutes of the manifest appearing, and apply it
+  across the 2-hour staged rollout window.
+- After testing, clean up:
+  - remove the temporary commit from the branch under test (and force push it to the remote chosen
+    in Phase 3, if the branch is to be kept);
+  - delete the local `DUMMY_BRANCH` branch;
+  - delete `TAG_NAME` locally and on `GITLAB_REMOTE`, falling back to the `glab api` call from
+    Phase 2 if GitLab refuses the push.
