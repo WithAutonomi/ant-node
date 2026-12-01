@@ -1,19 +1,26 @@
 //! Auto-apply upgrade functionality.
 //!
 //! This module handles the complete auto-upgrade workflow:
-//! 1. Download archive from GitHub releases
-//! 2. Extract the binary from tar.gz/zip
-//! 3. Verify ML-DSA signature
-//! 4. Replace running binary with backup
-//! 5. Restart the node process
+//! 1. Download the archive from the release origins, primary first, checking
+//!    its size and SHA-256 against the manifest
+//! 2. Download its detached signature the same way
+//! 3. Verify the ML-DSA signature over the archive
+//! 4. Extract the binary from tar.gz/zip
+//! 5. Check that the binary reports the manifest's version
+//! 6. Replace running binary with backup
+//! 7. Restart the node process
 
 use crate::error::{Error, Result};
 use crate::logging::{debug, error, info, warn};
 use crate::upgrade::binary_cache::BinaryCache;
-use crate::upgrade::traffic::{self, UpgradeFetch};
-use crate::upgrade::{signature, UpgradeInfo, UpgradeResult};
+use crate::upgrade::signature::{self, SIGNATURE_SIZE};
+use crate::upgrade::sources;
+use crate::upgrade::traffic::UpgradeFetch;
+use crate::upgrade::{UpgradeInfo, UpgradeResult};
 use flate2::read::GzDecoder;
+use saorsa_pqc::api::sig::MlDsaPublicKey;
 use semver::Version;
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
@@ -40,6 +47,11 @@ pub struct AutoApplyUpgrader {
     binary_cache: Option<BinaryCache>,
     /// When true, exit cleanly for service manager restart instead of spawning.
     stop_on_upgrade: bool,
+    /// Release origins, primary first.
+    sources: Vec<String>,
+    /// Key to verify signatures against instead of the pinned release key.
+    /// Only the test constructor sets it.
+    verify_key: Option<MlDsaPublicKey>,
 }
 
 impl AutoApplyUpgrader {
@@ -58,6 +70,25 @@ impl AutoApplyUpgrader {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             binary_cache: None,
             stop_on_upgrade: false,
+            sources: sources::default_sources(),
+            verify_key: None,
+        }
+    }
+
+    /// Create an upgrader that downloads from `sources` and verifies
+    /// signatures against `verify_key` (for testing).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_sources(
+        current_version: Version,
+        sources: Vec<String>,
+        verify_key: MlDsaPublicKey,
+    ) -> Self {
+        Self {
+            current_version,
+            sources,
+            verify_key: Some(verify_key),
+            ..Self::new()
         }
     }
 
@@ -283,54 +314,93 @@ impl AutoApplyUpgrader {
         })
     }
 
-    /// Download a file to the specified path.
-    async fn download(&self, url: &str, dest: &Path, kind: UpgradeFetch) -> Result<()> {
-        debug!("Downloading: {}", url);
+    /// Download the release archive from the first source whose copy
+    /// matches the manifest's size and SHA-256, and write it to `dest`.
+    async fn fetch_archive(&self, info: &UpgradeInfo, dest: &Path) -> Result<()> {
+        let expected_size = usize::try_from(info.size)
+            .ok()
+            .filter(|size| *size <= MAX_ARCHIVE_SIZE_BYTES)
+            .ok_or_else(|| {
+                Error::Upgrade(format!(
+                    "Manifest archive size {} exceeds the {MAX_ARCHIVE_SIZE_BYTES} byte limit",
+                    info.size
+                ))
+            })?;
 
-        // V2-834: count the body once fully read; anything short of that is
-        // an error for this fetch kind.
-        let bytes = match self.fetch_body(url).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                traffic::record_error(kind);
-                return Err(e);
-            }
-        };
-        traffic::record_rx(kind, bytes.len());
-
-        if bytes.len() > MAX_ARCHIVE_SIZE_BYTES {
-            return Err(Error::Upgrade(format!(
-                "Downloaded file too large: {} bytes (max {})",
-                bytes.len(),
-                MAX_ARCHIVE_SIZE_BYTES
-            )));
-        }
+        let bytes = sources::fetch_from_sources(
+            &self.client,
+            &self.sources,
+            &info.archive_key,
+            UpgradeFetch::Archive,
+            MAX_ARCHIVE_SIZE_BYTES,
+            |body| {
+                if body.len() != expected_size {
+                    return Err(format!(
+                        "size {} does not match the manifest's {expected_size}",
+                        body.len()
+                    ));
+                }
+                let sha256 = hex::encode(Sha256::digest(body));
+                if sha256 != info.sha256 {
+                    return Err(format!(
+                        "SHA-256 {sha256} does not match the manifest's {}",
+                        info.sha256
+                    ));
+                }
+                Ok(body.to_vec())
+            },
+        )
+        .await
+        .map_err(|reasons| {
+            Error::Network(format!(
+                "Release archive unavailable from all sources: {}",
+                reasons.join("; ")
+            ))
+        })?;
 
         fs::write(dest, &bytes)?;
         debug!("Downloaded {} bytes to {}", bytes.len(), dest.display());
         Ok(())
     }
 
-    /// GET `url` and read the whole body.
-    async fn fetch_body(&self, url: &str) -> Result<bytes::Bytes> {
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| Error::Network(format!("Download failed: {e}")))?;
+    /// Download the archive's detached signature from the first source that
+    /// serves exactly `SIGNATURE_SIZE` bytes, and write it to `dest`.
+    async fn fetch_signature(&self, info: &UpgradeInfo, dest: &Path) -> Result<()> {
+        let bytes = sources::fetch_from_sources(
+            &self.client,
+            &self.sources,
+            &info.signature_key,
+            UpgradeFetch::Signature,
+            SIGNATURE_SIZE,
+            |body| {
+                if body.len() == SIGNATURE_SIZE {
+                    Ok(body.to_vec())
+                } else {
+                    Err(format!(
+                        "signature is {} bytes, expected {SIGNATURE_SIZE}",
+                        body.len()
+                    ))
+                }
+            },
+        )
+        .await
+        .map_err(|reasons| {
+            Error::Network(format!(
+                "Release signature unavailable from all sources: {}",
+                reasons.join("; ")
+            ))
+        })?;
 
-        if !response.status().is_success() {
-            return Err(Error::Network(format!(
-                "Download returned status: {}",
-                response.status()
-            )));
-        }
+        fs::write(dest, &bytes)?;
+        Ok(())
+    }
 
-        response
-            .bytes()
-            .await
-            .map_err(|e| Error::Network(format!("Failed to read response: {e}")))
+    /// Verify the archive's ML-DSA signature against the pinned release key.
+    fn verify_signature(&self, archive: &Path, sig: &Path) -> Result<()> {
+        self.verify_key.as_ref().map_or_else(
+            || signature::verify_from_file(archive, sig),
+            |key| signature::verify_from_file_with_key(archive, sig, key),
+        )
     }
 
     /// Resolve the upgrade binary, checking the cache first and falling back
@@ -355,13 +425,13 @@ impl AutoApplyUpgrader {
             // cache stages + verifies the archive there; extraction then
             // reads exactly the verified bytes (no shared-file TOCTOU).
             if let Some(verified_archive) = cache.get_verified_archive(version_str, dest_dir) {
-                match Self::extract_binary(&verified_archive, dest_dir) {
+                match Self::extract_and_check_version(&verified_archive, dest_dir, info).await {
                     Ok(binary) => {
                         info!("Reused signature-verified cached archive for {version_str}");
                         return Ok(binary);
                     }
                     Err(e) => {
-                        warn!("Failed to extract from cached archive, will re-download: {e}");
+                        warn!("Failed to use cached archive, will re-download: {e}");
                         return self
                             .download_verify_extract(info, dest_dir, Some(cache))
                             .await;
@@ -383,7 +453,9 @@ impl AutoApplyUpgrader {
             // Re-check cache under the lock — another node may have populated
             // it. Same re-verification guarantee as the fast path.
             if let Some(verified_archive) = cache.get_verified_archive(version_str, dest_dir) {
-                if let Ok(binary) = Self::extract_binary(&verified_archive, dest_dir) {
+                if let Ok(binary) =
+                    Self::extract_and_check_version(&verified_archive, dest_dir, info).await
+                {
                     info!(
                         "Signature-verified cached archive became available under lock for {version_str}"
                     );
@@ -402,13 +474,13 @@ impl AutoApplyUpgrader {
         }
     }
 
-    /// Download archive, verify signature, extract binary, and optionally
-    /// store in the binary cache.
+    /// Download archive, verify signature, extract binary, check its
+    /// version, and optionally store the archive in the binary cache.
     ///
     /// # Errors
     ///
     /// Returns an error if any step (download, signature verification,
-    /// extraction) fails.
+    /// extraction, version check) fails.
     async fn download_verify_extract(
         &self,
         info: &UpgradeInfo,
@@ -418,33 +490,36 @@ impl AutoApplyUpgrader {
         let archive_path = dest_dir.join("archive");
         let sig_path = dest_dir.join("signature");
 
-        // Step 1: Download archive
+        // Step 1: Download archive, checking its size and SHA-256 against
+        // the manifest.
         info!("Downloading ant-node binary...");
-        self.download(&info.download_url, &archive_path, UpgradeFetch::Archive)
-            .await?;
+        self.fetch_archive(info, &archive_path).await?;
 
         // Step 2: Download signature
         info!("Downloading signature...");
-        self.download(&info.signature_url, &sig_path, UpgradeFetch::Signature)
-            .await?;
+        self.fetch_signature(info, &sig_path).await?;
 
         // Step 3: Verify signature on archive BEFORE extraction
         info!("Verifying ML-DSA signature on archive...");
-        signature::verify_from_file(&archive_path, &sig_path)?;
+        self.verify_signature(&archive_path, &sig_path)?;
         info!("Archive signature verified successfully");
 
-        // Step 4: Extract binary from the just-verified archive.
+        // Steps 4 and 5: Extract binary from the just-verified archive and
+        // check that it is the version the manifest claims.
         info!("Extracting binary from archive...");
-        let extracted_binary = Self::extract_binary(&archive_path, dest_dir)?;
+        let extracted_binary =
+            Self::extract_and_check_version(&archive_path, dest_dir, info).await?;
 
-        // Step 5: Cache the signature-verified ARCHIVE (+ its signature)
-        // AFTER successful extraction. We cache the signed artifact, never
-        // the extracted binary, so every later cache hit can re-verify the
-        // signature. Caching only after extract proves the archive is
-        // actually usable on this platform avoids turning a
+        // Step 6: Cache the signature-verified ARCHIVE (+ its signature)
+        // AFTER successful extraction and the version check. We cache the
+        // signed artifact, never the extracted binary, so every later cache
+        // hit can re-verify the signature. Caching only after extract proves
+        // the archive is actually usable on this platform avoids turning a
         // validly-signed-but-malformed release into a shared cache poison
         // pill (every later node would hit cache, fail extract, and
-        // re-download).
+        // re-download). Caching only after the version check keeps a
+        // mislabelled archive out of the cache entry for the claimed
+        // version.
         if let Some(c) = cache {
             let version_str = info.version.to_string();
             if let Err(e) = c.store_archive(&version_str, &archive_path, &sig_path) {
@@ -453,6 +528,18 @@ impl AutoApplyUpgrader {
         }
 
         Ok(extracted_binary)
+    }
+
+    /// Extract the binary from a verified archive and check that it reports
+    /// the manifest's version.
+    async fn extract_and_check_version(
+        archive_path: &Path,
+        dest_dir: &Path,
+        info: &UpgradeInfo,
+    ) -> Result<PathBuf> {
+        let binary = Self::extract_binary(archive_path, dest_dir)?;
+        check_binary_version(&binary, &info.version).await?;
+        Ok(binary)
     }
 
     /// Extract the ant-node binary from an archive (tar.gz or zip).
@@ -715,6 +802,24 @@ async fn on_disk_version(binary_path: &Path) -> Option<Version> {
     Version::parse(version_str).ok()
 }
 
+/// Refuse a binary that does not report exactly `expected` from `--version`.
+///
+/// The ML-DSA signature covers the archive but not a version, so without this
+/// a validly signed archive of one release could be served under another
+/// release's name. Running the binary is the only way to learn what it is.
+async fn check_binary_version(binary: &Path, expected: &Version) -> Result<()> {
+    match on_disk_version(binary).await {
+        Some(actual) if actual == *expected => Ok(()),
+        Some(actual) => Err(Error::Upgrade(format!(
+            "Version mismatch: manifest claims {expected} but the binary reports {actual}"
+        ))),
+        None => Err(Error::Upgrade(format!(
+            "Version mismatch: manifest claims {expected} but the binary reports \
+             no version (it could not be run, or its output was not understood)"
+        ))),
+    }
+}
+
 impl Default for AutoApplyUpgrader {
     fn default() -> Self {
         Self::new()
@@ -937,5 +1042,350 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         let result = AutoApplyUpgrader::extract_binary(&archive_path, dest.path());
         assert!(result.is_err());
+    }
+
+    // -- fetching from the sources and binding the version ---------------------
+
+    use crate::config::UpgradeChannel;
+    use crate::upgrade::test_http::{refused_base, TestServer};
+    use crate::upgrade::UpgradeMonitor;
+    use saorsa_pqc::api::sig::{ml_dsa_65, MlDsaSecretKey};
+    use std::sync::OnceLock;
+
+    const ARCHIVE_KEY: &str = "ant-node/1.1.0/ant-node-cli-linux-x64.tar.gz";
+    const SIG_KEY: &str = "ant-node/1.1.0/ant-node-cli-linux-x64.tar.gz.sig";
+
+    /// One generated keypair for the whole module (keygen is expensive).
+    fn test_keypair() -> &'static (MlDsaPublicKey, MlDsaSecretKey) {
+        static KP: OnceLock<(MlDsaPublicKey, MlDsaSecretKey)> = OnceLock::new();
+        KP.get_or_init(|| ml_dsa_65().generate_keypair().unwrap())
+    }
+
+    /// A signed release whose `ant-node` is a script printing `ant-node {reports}`.
+    struct Release {
+        archive: Vec<u8>,
+        sig: Vec<u8>,
+        info: UpgradeInfo,
+    }
+
+    fn release(version: &str, reports: &str) -> Release {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("#!/bin/sh\necho \"ant-node {reports}\"\n");
+        let archive_path = create_tar_gz_archive(dir.path(), "ant-node", script.as_bytes());
+        let archive = fs::read(archive_path).unwrap();
+        let sig = ml_dsa_65()
+            .sign_with_context(&test_keypair().1, &archive, signature::SIGNING_CONTEXT)
+            .unwrap()
+            .to_bytes();
+        let info = UpgradeInfo {
+            version: Version::parse(version).unwrap(),
+            archive_key: ARCHIVE_KEY.to_string(),
+            signature_key: SIG_KEY.to_string(),
+            sha256: hex::encode(Sha256::digest(&archive)),
+            size: archive.len() as u64,
+        };
+        Release { archive, sig, info }
+    }
+
+    fn upgrader_for(sources: Vec<String>) -> AutoApplyUpgrader {
+        AutoApplyUpgrader::with_sources(Version::new(1, 0, 0), sources, test_keypair().0.clone())
+    }
+
+    fn serve_release(server: &TestServer, r: &Release) {
+        server.serve(ARCHIVE_KEY, r.archive.clone());
+        server.serve(SIG_KEY, r.sig.clone());
+    }
+
+    #[tokio::test]
+    async fn archive_primary_fails_and_fallback_succeeds() {
+        let r = release("1.1.0", "1.1.0");
+        let fallback = TestServer::start().await;
+        serve_release(&fallback, &r);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("archive");
+
+        upgrader_for(vec![refused_base().await, fallback.base()])
+            .fetch_archive(&r.info, &path)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), r.archive);
+    }
+
+    #[tokio::test]
+    async fn archive_primary_succeeds_and_fallback_is_not_contacted() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        let fallback = TestServer::start().await;
+        serve_release(&primary, &r);
+        serve_release(&fallback, &r);
+        let dest = tempfile::tempdir().unwrap();
+
+        upgrader_for(vec![primary.base(), fallback.base()])
+            .fetch_archive(&r.info, &dest.path().join("archive"))
+            .await
+            .unwrap();
+
+        assert_eq!(fallback.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn archive_size_mismatch_moves_to_the_next_source() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        let mut longer = r.archive.clone();
+        longer.push(0);
+        primary.serve(ARCHIVE_KEY, longer);
+        let fallback = TestServer::start().await;
+        serve_release(&fallback, &r);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("archive");
+
+        upgrader_for(vec![primary.base(), fallback.base()])
+            .fetch_archive(&r.info, &path)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), r.archive);
+        assert_eq!(fallback.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn archive_sha256_mismatch_moves_to_the_next_source() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        let mut flipped = r.archive.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0xff;
+        primary.serve(ARCHIVE_KEY, flipped);
+        let fallback = TestServer::start().await;
+        serve_release(&fallback, &r);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("archive");
+
+        upgrader_for(vec![primary.base(), fallback.base()])
+            .fetch_archive(&r.info, &path)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), r.archive);
+        assert_eq!(fallback.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn archive_both_sources_fail() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        let fallback = TestServer::start().await;
+        fallback.respond(ARCHIVE_KEY, 403, "AccessDenied");
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("archive");
+
+        let err = upgrader_for(vec![primary.base(), fallback.base()])
+            .fetch_archive(&r.info, &path)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains("Release archive unavailable from all sources"),
+            "{err}"
+        );
+        assert!(
+            err.contains("status 404") && err.contains("status 403"),
+            "{err}"
+        );
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn archive_over_the_size_limit_is_refused_before_download() {
+        let mut r = release("1.1.0", "1.1.0");
+        r.info.size = MAX_ARCHIVE_SIZE_BYTES as u64 + 1;
+        let primary = TestServer::start().await;
+        serve_release(&primary, &r);
+        let dest = tempfile::tempdir().unwrap();
+
+        assert!(upgrader_for(vec![primary.base()])
+            .fetch_archive(&r.info, &dest.path().join("archive"))
+            .await
+            .is_err());
+        assert_eq!(primary.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn signature_primary_fails_and_fallback_succeeds() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        primary.respond(SIG_KEY, 403, "AccessDenied");
+        let fallback = TestServer::start().await;
+        serve_release(&fallback, &r);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("signature");
+
+        upgrader_for(vec![primary.base(), fallback.base()])
+            .fetch_signature(&r.info, &path)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), r.sig);
+    }
+
+    #[tokio::test]
+    async fn signature_of_the_wrong_length_moves_to_the_next_source() {
+        let r = release("1.1.0", "1.1.0");
+        let primary = TestServer::start().await;
+        primary.serve(SIG_KEY, r.sig[..SIGNATURE_SIZE - 1].to_vec());
+        let fallback = TestServer::start().await;
+        serve_release(&fallback, &r);
+        let dest = tempfile::tempdir().unwrap();
+        let path = dest.path().join("signature");
+
+        upgrader_for(vec![primary.base(), fallback.base()])
+            .fetch_signature(&r.info, &path)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), r.sig);
+        assert_eq!(fallback.hits(), 1);
+    }
+
+    /// The manifest comes from one origin and the archive and signature from the other.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manifest_from_one_source_and_archive_from_the_other() {
+        let r = release("1.1.0", "1.1.0");
+        let a = TestServer::start().await;
+        let b = TestServer::start().await;
+        a.serve(
+            "ant-node/manifest.json",
+            serde_json::json!({
+                "schema_version": 1,
+                "product": "ant-node",
+                "version": "1.1.0",
+                "platforms": {
+                    "linux-x64": {
+                        "key": ARCHIVE_KEY,
+                        "size": r.info.size,
+                        "sha256": r.info.sha256,
+                        "signature_key": SIG_KEY,
+                    }
+                }
+            })
+            .to_string(),
+        );
+        serve_release(&b, &r);
+        let sources = vec![a.base(), b.base()];
+
+        let info = UpgradeMonitor::with_sources(
+            UpgradeChannel::Stable,
+            Version::new(1, 0, 0),
+            sources.clone(),
+            Some("linux-x64"),
+        )
+        .check_for_updates()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(info, r.info);
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = BinaryCache::new_with_verify_key(
+            cache_dir.path().to_path_buf(),
+            test_keypair().0.clone(),
+        );
+        let dest = tempfile::tempdir().unwrap();
+        let binary = upgrader_for(sources)
+            .download_verify_extract(&info, dest.path(), Some(&cache))
+            .await
+            .unwrap();
+
+        assert_eq!(on_disk_version(&binary).await, Some(Version::new(1, 1, 0)));
+        assert!(cache.cached_archive_path("1.1.0").exists());
+    }
+
+    /// A validly signed archive whose binary is another version is refused and never cached.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_mismatch_is_refused_and_not_cached() {
+        let r = release("1.1.0", "9.9.9");
+        let primary = TestServer::start().await;
+        serve_release(&primary, &r);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = BinaryCache::new_with_verify_key(
+            cache_dir.path().to_path_buf(),
+            test_keypair().0.clone(),
+        );
+        let dest = tempfile::tempdir().unwrap();
+
+        let err = upgrader_for(vec![primary.base()])
+            .download_verify_extract(&r.info, dest.path(), Some(&cache))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::Upgrade(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "upgrade error: Version mismatch: manifest claims 1.1.0 but the binary reports 9.9.9"
+        );
+        assert!(!cache.cached_archive_path("1.1.0").exists());
+        assert!(fs::read_dir(cache_dir.path()).unwrap().next().is_none());
+    }
+
+    /// A binary that cannot report a version is refused too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binary_that_reports_no_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ant-node");
+        fs::write(&bin, b"not a program").unwrap();
+
+        let err = check_binary_version(&bin, &Version::new(1, 1, 0))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Version mismatch: manifest claims 1.1.0 but the binary reports"),
+            "{err}"
+        );
+    }
+
+    /// A cached archive whose binary fails the version check is not used: the
+    /// upgrader falls through to a fresh download.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mislabelled_cache_hit_falls_through_to_a_fresh_download() {
+        let good = release("1.1.0", "1.1.0");
+        let bad = release("1.1.0", "1.0.5");
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = BinaryCache::new_with_verify_key(
+            cache_dir.path().to_path_buf(),
+            test_keypair().0.clone(),
+        );
+        let staging = tempfile::tempdir().unwrap();
+        fs::write(staging.path().join("a"), &bad.archive).unwrap();
+        fs::write(staging.path().join("s"), &bad.sig).unwrap();
+        cache
+            .store_archive(
+                "1.1.0",
+                &staging.path().join("a"),
+                &staging.path().join("s"),
+            )
+            .unwrap();
+
+        let primary = TestServer::start().await;
+        serve_release(&primary, &good);
+        let dest = tempfile::tempdir().unwrap();
+        let binary = upgrader_for(vec![primary.base()])
+            .with_binary_cache(cache)
+            .resolve_upgrade_binary(&good.info, dest.path(), "1.1.0")
+            .await
+            .unwrap();
+
+        assert_eq!(on_disk_version(&binary).await, Some(Version::new(1, 1, 0)));
+        assert!(
+            primary.hits() >= 2,
+            "archive and signature must be downloaded"
+        );
     }
 }

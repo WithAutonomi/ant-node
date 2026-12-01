@@ -1,8 +1,8 @@
 //! Shared cache directory for upgrade artifacts.
 //!
 //! Multiple ant-node instances on the same machine share a single cache
-//! directory so that release metadata and downloaded binaries are fetched only
-//! once, reducing GitHub API calls and bandwidth.
+//! directory so that release manifests and downloaded archives are fetched
+//! only once, reducing requests to the release origins and bandwidth.
 
 use crate::error::{Error, Result};
 use std::fs;

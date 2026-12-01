@@ -457,11 +457,8 @@ impl NodeBuilder {
     }
 
     fn build_upgrade_monitor(config: &NodeConfig, node_id_seed: &[u8]) -> UpgradeMonitor {
-        let mut monitor = UpgradeMonitor::new(
-            config.upgrade.github_repo.clone(),
-            config.upgrade.channel,
-            config.upgrade.check_interval_hours,
-        );
+        let mut monitor =
+            UpgradeMonitor::new(config.upgrade.channel, config.upgrade.check_interval_hours);
 
         if let Ok(cache_dir) = upgrade_cache_dir() {
             monitor = monitor.with_release_cache(ReleaseCache::new(
@@ -730,7 +727,7 @@ impl RunningNode {
                 }
 
                 // Add randomized jitter before the first upgrade check to prevent all nodes
-                // from hitting the GitHub API simultaneously when started together.
+                // from hitting the release origins simultaneously when started together.
                 {
                     let jitter_duration = jittered_interval(monitor.check_interval());
                     let first_check_time = chrono::Utc::now()

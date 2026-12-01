@@ -155,7 +155,7 @@ ant-node/
 │   │
 │   └── upgrade/                  # AUTO-UPGRADE (NEW CODE - Critical)
 │       ├── mod.rs
-│       ├── monitor.rs            # GitHub release polling
+│       ├── monitor.rs            # Release manifest polling (R2 primary, Spaces fallback)
 │       ├── signature.rs          # ML-DSA binary verification
 │       └── executor.rs           # Process replacement + rollback
 │
@@ -333,7 +333,7 @@ node.report_trust_event(&peer, event)  // Report trust signals
 ```rust
 /// Auto-upgrade system (not in saorsa-core)
 pub struct UpgradeMonitor {
-    github_repo: String,                      // "WithAutonomi/ant-node"
+    sources: Vec<String>,                     // Compiled-in release origins, primary first
     release_signing_key: MlDsaPublicKey,      // Embedded in binary
     check_interval: Duration,                 // Default: 1 hour
     rollback_dir: PathBuf,                    // For failed upgrades
@@ -385,7 +385,7 @@ pub struct NodeLifecycle {
 
 **This is the one system that doesn't exist in saorsa-core**
 
-- [ ] GitHub release monitor with configurable check interval
+- [ ] Release manifest monitor with configurable check interval (sources compiled in; see ADR-0031)
 - [ ] ML-DSA-65 signature verification for binaries
 - [ ] Process replacement with state preservation
 - [ ] Rollback functionality (backup current binary)

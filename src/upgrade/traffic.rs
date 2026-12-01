@@ -13,11 +13,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub enum UpgradeFetch {
     /// Release archive (auto-apply path).
     Archive,
-    /// Raw binary (legacy path).
+    /// Raw binary. Nothing fetches one any more: the legacy upgrader that did
+    /// was removed. The variant stays so the summary line keeps its
+    /// `binary_*` fields, whose names are a contract with the rollout tooling
+    /// that parses that line; they now always read zero.
+    #[allow(dead_code)]
     Binary,
     /// Detached signature file.
     Signature,
-    /// GitHub releases / manifest poll.
+    /// Release manifest poll.
     Manifest,
 }
 

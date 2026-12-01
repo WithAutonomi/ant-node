@@ -1,21 +1,36 @@
-//! Disk cache for GitHub release metadata.
+//! Disk cache for release manifests.
 //!
 //! When multiple ant-node instances run on the same machine, each would
-//! otherwise poll the GitHub API independently.  `ReleaseCache` stores the
-//! most recent API response on disk with a configurable TTL so that only the
-//! first node to hit a stale cache actually contacts GitHub.
+//! otherwise fetch the release manifest independently. `ReleaseCache` stores
+//! the most recently validated manifests on disk with a configurable TTL so
+//! that only the first node to hit a stale cache actually contacts the
+//! release origins.
+//!
+//! The cache lives in `release-manifest.json` and is locked through
+//! `release-manifest.lock`. Older builds, which read a release list, used
+//! `releases.json` and `releases.lock` in the same directory; during a
+//! rollout old and new nodes share the directory, so this cache never reads
+//! or writes those files.
 
 use crate::error::{Error, Result};
 use crate::logging::debug;
-use crate::upgrade::monitor::{Asset, GitHubRelease};
+use crate::upgrade::manifest::{validate_entry, PlatformEntry, ReleaseManifest};
 use fs2::FileExt;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// On-disk cache for GitHub release metadata.
+/// Cache file name.
+const CACHE_FILE: &str = "release-manifest.json";
+/// Lock file name.
+const LOCK_FILE: &str = "release-manifest.lock";
+/// Temporary file the cache is written to before being renamed into place.
+const TMP_FILE: &str = "release-manifest.json.tmp";
+
+/// On-disk cache for validated release manifests.
 #[derive(Clone)]
 pub struct ReleaseCache {
     /// Directory that holds the cache file and its lock.
@@ -26,81 +41,43 @@ pub struct ReleaseCache {
 
 /// Serialized container written to disk.
 #[derive(Serialize, Deserialize)]
-struct CachedReleases {
-    /// The GitHub repo these releases belong to (e.g. "owner/repo").
-    repo: String,
-    /// When the releases were fetched (seconds since UNIX epoch).
+struct CachedManifests {
+    /// The manifest keys these manifests were fetched for, in order.
+    manifest_keys: Vec<String>,
+    /// When the manifests were fetched (seconds since UNIX epoch).
     fetched_at_epoch_secs: u64,
-    /// The cached release objects.
-    releases: Vec<CachedRelease>,
+    /// The cached manifests.
+    manifests: Vec<CachedManifest>,
 }
 
-/// Serialized mirror of [`GitHubRelease`].
+/// Serialized form of a [`ReleaseManifest`].
 #[derive(Serialize, Deserialize)]
-struct CachedRelease {
-    tag_name: String,
-    name: String,
-    body: String,
-    prerelease: bool,
-    assets: Vec<CachedAsset>,
+struct CachedManifest {
+    version: String,
+    platform: Option<PlatformEntry>,
 }
 
-/// Serialized mirror of [`Asset`].
-#[derive(Serialize, Deserialize)]
-struct CachedAsset {
-    name: String,
-    browser_download_url: String,
-}
-
-// ---------------------------------------------------------------------------
-// Conversions
-// ---------------------------------------------------------------------------
-
-impl From<&GitHubRelease> for CachedRelease {
-    fn from(r: &GitHubRelease) -> Self {
+impl From<&ReleaseManifest> for CachedManifest {
+    fn from(m: &ReleaseManifest) -> Self {
         Self {
-            tag_name: r.tag_name.clone(),
-            name: r.name.clone(),
-            body: r.body.clone(),
-            prerelease: r.prerelease,
-            assets: r.assets.iter().map(CachedAsset::from).collect(),
+            version: m.version.to_string(),
+            platform: m.platform.clone(),
         }
     }
 }
 
-impl From<CachedRelease> for GitHubRelease {
-    fn from(c: CachedRelease) -> Self {
-        Self {
-            tag_name: c.tag_name,
-            name: c.name,
-            body: c.body,
-            prerelease: c.prerelease,
-            assets: c.assets.into_iter().map(Asset::from).collect(),
-        }
+impl CachedManifest {
+    /// Re-validate on the way out, so a damaged entry is a miss rather than
+    /// an unchecked key.
+    fn into_manifest(self) -> Option<ReleaseManifest> {
+        let version = Version::parse(&self.version).ok()?;
+        let platform = match self.platform {
+            Some(entry) => Some(validate_entry(entry).ok()?),
+            None => None,
+        };
+        Some(ReleaseManifest { version, platform })
     }
 }
-
-impl From<&Asset> for CachedAsset {
-    fn from(a: &Asset) -> Self {
-        Self {
-            name: a.name.clone(),
-            browser_download_url: a.browser_download_url.clone(),
-        }
-    }
-}
-
-impl From<CachedAsset> for Asset {
-    fn from(c: CachedAsset) -> Self {
-        Self {
-            name: c.name,
-            browser_download_url: c.browser_download_url,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ReleaseCache implementation
-// ---------------------------------------------------------------------------
 
 impl ReleaseCache {
     /// Create a new release cache backed by the given directory.
@@ -109,19 +86,19 @@ impl ReleaseCache {
         Self { cache_dir, ttl }
     }
 
-    /// Return the cached releases if the cache file exists, belongs to the
-    /// same repo, and has not expired.  Returns `None` on any error (missing,
-    /// corrupted, expired, wrong repo) — callers should fall back to the
-    /// network in that case.
+    /// Return the cached manifests if the cache file exists, was fetched for
+    /// the same manifest keys, and has not expired. Returns `None` on any
+    /// error (missing, corrupted, expired, other keys); callers should fall
+    /// back to the network in that case.
     #[must_use]
-    pub fn read_if_valid(&self, repo: &str) -> Option<Vec<GitHubRelease>> {
+    pub fn read_if_valid(&self, manifest_keys: &[String]) -> Option<Vec<ReleaseManifest>> {
         let data = fs::read_to_string(self.cache_file()).ok()?;
-        let cached: CachedReleases = serde_json::from_str(&data).ok()?;
+        let cached: CachedManifests = serde_json::from_str(&data).ok()?;
 
-        if cached.repo != repo {
+        if cached.manifest_keys != manifest_keys {
             debug!(
-                "Release cache repo mismatch: cached={}, wanted={}",
-                cached.repo, repo
+                "Release cache key mismatch: cached={:?}, wanted={:?}",
+                cached.manifest_keys, manifest_keys
             );
             return None;
         }
@@ -137,25 +114,24 @@ impl ReleaseCache {
             return None;
         }
 
-        Some(
-            cached
-                .releases
-                .into_iter()
-                .map(GitHubRelease::from)
-                .collect(),
-        )
+        cached
+            .manifests
+            .into_iter()
+            .map(CachedManifest::into_manifest)
+            .collect()
     }
 
     /// Acquire the exclusive cache lock, re-check the cache, and return
-    /// valid cached releases if another node populated them while we waited.
+    /// valid cached manifests if another node populated them while we
+    /// waited.
     ///
-    /// Returns `Ok(Some(releases))` if a valid cache was found under the
-    /// lock, or `Ok(None)` if the cache is still stale/missing and the
-    /// caller should fetch from the network.  The returned
-    /// The returned lock guard must be held until after writing the fresh
-    /// data so that other nodes block rather than all hitting the API.
+    /// Returns `Ok(Some(manifests))` if a valid cache was found under the
+    /// lock, or `Ok(None)` if the cache is still stale or missing and the
+    /// caller should fetch from the network. The returned lock guard must be
+    /// held until after writing the fresh data so that other nodes block
+    /// rather than all hitting the origins.
     ///
-    /// **Note:** `lock_exclusive()` blocks the calling thread.  Callers in
+    /// **Note:** `lock_exclusive()` blocks the calling thread. Callers in
     /// async contexts should wrap this in `tokio::task::spawn_blocking`.
     ///
     /// # Errors
@@ -163,19 +139,14 @@ impl ReleaseCache {
     /// Returns an error if the lock file cannot be created or acquired.
     pub fn lock_and_recheck(
         &self,
-        repo: &str,
-    ) -> Result<(ReleaseCacheLockGuard, Option<Vec<GitHubRelease>>)> {
-        let lock_path = self.lock_file();
-        let lock = File::create(&lock_path)
-            .map_err(|e| Error::Upgrade(format!("Failed to create release cache lock: {e}")))?;
-        lock.lock_exclusive()
-            .map_err(|e| Error::Upgrade(format!("Failed to acquire release cache lock: {e}")))?;
-
-        let cached = self.read_if_valid(repo);
+        manifest_keys: &[String],
+    ) -> Result<(ReleaseCacheLockGuard, Option<Vec<ReleaseManifest>>)> {
+        let lock = self.lock()?;
+        let cached = self.read_if_valid(manifest_keys);
         Ok((ReleaseCacheLockGuard { _file: lock }, cached))
     }
 
-    /// Write releases to the cache, using an exclusive file lock to
+    /// Write manifests to the cache, using an exclusive file lock to
     /// coordinate with other nodes on the same machine.
     ///
     /// The write is atomic: data goes to a temp file first, then is renamed
@@ -185,22 +156,16 @@ impl ReleaseCache {
     ///
     /// Returns an error if the lock cannot be acquired or the file cannot be
     /// written.
-    pub fn write(&self, repo: &str, releases: &[GitHubRelease]) -> Result<()> {
-        let lock_path = self.lock_file();
-        let lock = File::create(&lock_path)
-            .map_err(|e| Error::Upgrade(format!("Failed to create release cache lock: {e}")))?;
-        lock.lock_exclusive()
-            .map_err(|e| Error::Upgrade(format!("Failed to acquire release cache lock: {e}")))?;
-
-        let result = self.write_inner(repo, releases);
-
+    pub fn write(&self, manifest_keys: &[String], manifests: &[ReleaseManifest]) -> Result<()> {
+        let lock = self.lock()?;
+        let result = self.write_inner(manifest_keys, manifests);
         drop(lock); // Dropping the file releases the exclusive lock
         result
     }
 
-    /// Write releases to the cache while the caller already holds the
-    /// lock guard.  The guard is consumed to ensure the lock is released
-    /// after writing.
+    /// Write manifests to the cache while the caller already holds the lock
+    /// guard. The guard is consumed to ensure the lock is released after
+    /// writing.
     ///
     /// # Errors
     ///
@@ -208,24 +173,32 @@ impl ReleaseCache {
     pub fn write_under_lock(
         &self,
         _guard: ReleaseCacheLockGuard,
-        repo: &str,
-        releases: &[GitHubRelease],
+        manifest_keys: &[String],
+        manifests: &[ReleaseManifest],
     ) -> Result<()> {
-        self.write_inner(repo, releases)
+        self.write_inner(manifest_keys, manifests)
     }
 
     // -- private helpers -----------------------------------------------------
 
-    fn write_inner(&self, repo: &str, releases: &[GitHubRelease]) -> Result<()> {
+    fn lock(&self) -> Result<File> {
+        let lock = File::create(self.lock_file())
+            .map_err(|e| Error::Upgrade(format!("Failed to create release cache lock: {e}")))?;
+        lock.lock_exclusive()
+            .map_err(|e| Error::Upgrade(format!("Failed to acquire release cache lock: {e}")))?;
+        Ok(lock)
+    }
+
+    fn write_inner(&self, manifest_keys: &[String], manifests: &[ReleaseManifest]) -> Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| Error::Upgrade(format!("System clock error: {e}")))?
             .as_secs();
 
-        let cached = CachedReleases {
-            repo: repo.to_string(),
+        let cached = CachedManifests {
+            manifest_keys: manifest_keys.to_vec(),
             fetched_at_epoch_secs: now,
-            releases: releases.iter().map(CachedRelease::from).collect(),
+            manifests: manifests.iter().map(CachedManifest::from).collect(),
         };
 
         let json = serde_json::to_string(&cached)
@@ -233,7 +206,7 @@ impl ReleaseCache {
 
         // Write to temp file then rename into place.
         // Remove dest first on Windows where rename fails if it exists.
-        let tmp_path = self.cache_dir.join("releases.json.tmp");
+        let tmp_path = self.cache_dir.join(TMP_FILE);
         {
             let mut f = File::create(&tmp_path)?;
             f.write_all(json.as_bytes())?;
@@ -243,16 +216,16 @@ impl ReleaseCache {
         let _ = fs::remove_file(&cache_file);
         fs::rename(&tmp_path, &cache_file)?;
 
-        debug!("Wrote release cache ({} releases)", releases.len());
+        debug!("Wrote release cache ({} manifests)", manifests.len());
         Ok(())
     }
 
     fn cache_file(&self) -> PathBuf {
-        self.cache_dir.join("releases.json")
+        self.cache_dir.join(CACHE_FILE)
     }
 
     fn lock_file(&self) -> PathBuf {
-        self.cache_dir.join("releases.lock")
+        self.cache_dir.join(LOCK_FILE)
     }
 }
 
@@ -273,17 +246,26 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn sample_releases() -> Vec<GitHubRelease> {
-        vec![GitHubRelease {
-            tag_name: "v1.2.0".to_string(),
-            name: "Release 1.2.0".to_string(),
-            body: "Notes".to_string(),
-            prerelease: false,
-            assets: vec![Asset {
-                name: "ant-node-x86_64-linux.tar.gz".to_string(),
-                browser_download_url: "https://example.com/bin".to_string(),
-            }],
-        }]
+    fn keys() -> Vec<String> {
+        vec!["ant-node/manifest.json".to_string()]
+    }
+
+    fn sample_manifests() -> Vec<ReleaseManifest> {
+        vec![
+            ReleaseManifest {
+                version: Version::new(1, 2, 0),
+                platform: Some(PlatformEntry {
+                    key: "ant-node/1.2.0/ant-node-cli-linux-x64.tar.gz".to_string(),
+                    size: 42,
+                    sha256: "ab".repeat(32),
+                    signature_key: "ant-node/1.2.0/ant-node-cli-linux-x64.tar.gz.sig".to_string(),
+                }),
+            },
+            ReleaseManifest {
+                version: Version::parse("1.3.0-beta.1").unwrap(),
+                platform: None,
+            },
+        ]
     }
 
     #[test]
@@ -291,13 +273,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
 
-        cache.write("owner/repo", &sample_releases()).unwrap();
+        cache.write(&keys(), &sample_manifests()).unwrap();
 
-        let loaded = cache.read_if_valid("owner/repo").unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].tag_name, "v1.2.0");
-        assert_eq!(loaded[0].assets.len(), 1);
-        assert_eq!(loaded[0].assets[0].name, "ant-node-x86_64-linux.tar.gz");
+        let loaded = cache.read_if_valid(&keys()).unwrap();
+        assert_eq!(loaded, sample_manifests());
+        assert!(tmp.path().join("release-manifest.json").exists());
+        assert!(tmp.path().join("release-manifest.lock").exists());
     }
 
     #[test]
@@ -306,19 +287,21 @@ mod tests {
         // TTL of 0 seconds — anything written is immediately expired
         let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_secs(0));
 
-        cache.write("owner/repo", &sample_releases()).unwrap();
+        cache.write(&keys(), &sample_manifests()).unwrap();
 
-        assert!(cache.read_if_valid("owner/repo").is_none());
+        assert!(cache.read_if_valid(&keys()).is_none());
     }
 
     #[test]
-    fn test_wrong_repo_returns_none() {
+    fn test_key_mismatch_returns_none() {
         let tmp = TempDir::new().unwrap();
         let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
 
-        cache.write("owner/repo", &sample_releases()).unwrap();
+        cache.write(&keys(), &sample_manifests()).unwrap();
 
-        assert!(cache.read_if_valid("other/repo").is_none());
+        assert!(cache
+            .read_if_valid(&["staging/ant-node/manifest.json".to_string()])
+            .is_none());
     }
 
     #[test]
@@ -328,7 +311,23 @@ mod tests {
 
         fs::write(cache.cache_file(), "not valid json!!!").unwrap();
 
-        assert!(cache.read_if_valid("owner/repo").is_none());
+        assert!(cache.read_if_valid(&keys()).is_none());
+    }
+
+    #[test]
+    fn test_damaged_entry_returns_none() {
+        let tmp = TempDir::new().unwrap();
+        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
+        cache.write(&keys(), &sample_manifests()).unwrap();
+
+        let data = fs::read_to_string(cache.cache_file()).unwrap();
+        fs::write(
+            cache.cache_file(),
+            data.replace("ant-node/1.2.0/ant-node-cli", "/abs/ant-node-cli"),
+        )
+        .unwrap();
+
+        assert!(cache.read_if_valid(&keys()).is_none());
     }
 
     #[test]
@@ -336,6 +335,35 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
 
-        assert!(cache.read_if_valid("owner/repo").is_none());
+        assert!(cache.read_if_valid(&keys()).is_none());
+    }
+
+    /// Old and new nodes share the cache directory during a rollout. The old
+    /// format must be neither read nor touched.
+    #[test]
+    fn test_old_format_releases_json_is_neither_read_nor_modified() {
+        let tmp = TempDir::new().unwrap();
+        let old = r#"{"repo":"ant-node/manifest.json","fetched_at_epoch_secs":99999999999,"releases":[]}"#;
+        fs::write(tmp.path().join("releases.json"), old).unwrap();
+        fs::write(tmp.path().join("releases.lock"), "").unwrap();
+
+        let cache = ReleaseCache::new(tmp.path().to_path_buf(), Duration::from_mins(5));
+        assert!(cache.read_if_valid(&keys()).is_none());
+
+        let (guard, cached) = cache.lock_and_recheck(&keys()).unwrap();
+        assert!(cached.is_none());
+        cache
+            .write_under_lock(guard, &keys(), &sample_manifests())
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("releases.json")).unwrap(),
+            old
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("releases.lock")).unwrap(),
+            ""
+        );
+        assert_eq!(cache.read_if_valid(&keys()).unwrap(), sample_manifests());
     }
 }

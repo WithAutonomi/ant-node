@@ -639,22 +639,36 @@ ant-node automatically stays up-to-date with secure, verified upgrades across **
 
 ### Cross-Platform Support
 
-| Platform | Architecture | Binary |
-|----------|--------------|--------|
-| **Linux** | x86_64, aarch64 | `ant-node-linux-*` |
-| **macOS** | x86_64, aarch64 (Apple Silicon) | `ant-node-darwin-*` |
-| **Windows** | x86_64 | `ant-node-windows-*.exe` |
+| Platform | Architecture | Manifest platform |
+|----------|--------------|-------------------|
+| **Linux** | x86_64, aarch64 | `linux-x64`, `linux-arm64` |
+| **macOS** | x86_64, aarch64 (Apple Silicon) | `macos-x64`, `macos-arm64` |
+| **Windows** | x86_64 | `windows-x64` |
 
-The auto-upgrade system automatically detects the current platform and downloads the correct binary.
+The auto-upgrade system maps the current platform exactly to its entry in the release manifest. Any other platform never gets an upgrade.
+
+### Where Upgrades Come From
+
+Every release is published to two origins that mirror each other byte for byte:
+
+| Role | Base URL |
+|------|----------|
+| Primary | `https://downloads.autonomi.com` |
+| Fallback | `https://autonomi-releases.lon1.digitaloceanspaces.com` |
+
+Each origin serves a release manifest at `ant-node/manifest.json`. It names the current full release and gives the archive key, size and SHA-256 for each platform. The manifest, the archive and the signature are each fetched from the primary first, and from the fallback only if the primary fails.
+
+The sources are compiled in and **are not configurable**: there is no config field, CLI flag or environment variable for them. See [ADR-0031](docs/adr/ADR-0031-upgrades-from-release-manifests-on-two-origins.md).
 
 ### How It Works
 
-1. **Monitor**: Periodically check GitHub releases for new versions
-2. **Download**: Fetch the correct binary for the current platform
-3. **Verify**: Validate ML-DSA-65 signature against embedded public key
-4. **Stage**: Download completes before any changes are made
-5. **Apply**: Replace current binary and restart
-6. **Rollback**: Automatic rollback if new version fails health checks
+1. **Monitor**: Periodically read the release manifest for new versions
+2. **Download**: Fetch this platform's archive and its signature
+3. **Verify**: Check the archive's size and SHA-256 against the manifest, then validate its ML-DSA-65 signature against the embedded public key
+4. **Bind**: Run the extracted binary with `--version` and refuse it unless it reports the manifest's version
+5. **Stage**: Download completes before any changes are made
+6. **Apply**: Replace current binary and restart
+7. **Rollback**: Automatic rollback if new version fails health checks
 
 ### Network-Safe Staged Rollout
 
@@ -730,7 +744,6 @@ ant-node --upgrade-channel beta
 [upgrade]
 channel = "stable"
 check_interval_hours = 1
-github_repo = "WithAutonomi/ant-node"
 stop_on_upgrade = false  # Set true when running under a service manager
 # staged_rollout_hours = 24  # For staged rollout
 ```
@@ -1027,7 +1040,6 @@ bootstrap = [
 # Upgrades are always enabled; configure behavior here
 channel = "stable"
 check_interval_hours = 1
-github_repo = "WithAutonomi/ant-node"
 stop_on_upgrade = false
 
 [migration]

@@ -289,6 +289,9 @@ const fn default_webrtc_direct_max_in_flight_bytes_per_ip() -> usize {
 }
 
 /// Auto-upgrade configuration.
+///
+/// Where upgrades come from is not configurable: the release origins are
+/// compiled in (see `upgrade::sources` and ADR-0031).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpgradeConfig {
     /// Release channel.
@@ -298,10 +301,6 @@ pub struct UpgradeConfig {
     /// Check interval in hours.
     #[serde(default = "default_check_interval")]
     pub check_interval_hours: u64,
-
-    /// GitHub repository in "owner/repo" format for release monitoring.
-    #[serde(default = "default_github_repo")]
-    pub github_repo: String,
 
     /// Staged rollout window in hours.
     ///
@@ -497,15 +496,10 @@ impl Default for UpgradeConfig {
         Self {
             channel: UpgradeChannel::default(),
             check_interval_hours: default_check_interval(),
-            github_repo: default_github_repo(),
             staged_rollout_hours: default_staged_rollout_hours(),
             stop_on_upgrade: false,
         }
     }
-}
-
-fn default_github_repo() -> String {
-    "WithAutonomi/ant-node".to_string()
 }
 
 /// Default base directory for node data (platform data dir for "ant").
@@ -788,6 +782,32 @@ rewards_address = "0x0000000000000000000000000000000000000001"
 
     use super::*;
     use serial_test::serial;
+
+    /// A config file that still names the GitHub repository loads.
+    ///
+    /// `github_repo` chose where upgrades came from until the release origins were compiled
+    /// in. Config files on the fleet still carry it, so it must be ignored, not rejected.
+    #[test]
+    fn a_config_file_with_github_repo_still_loads() {
+        let previous = r#"
+[upgrade]
+channel = "stable"
+check_interval_hours = 1
+github_repo = "WithAutonomi/ant-node"
+staged_rollout_hours = 1
+
+[payment]
+rewards_address = "0x0000000000000000000000000000000000000001"
+"#;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, previous).expect("write the config");
+
+        let parsed = NodeConfig::from_file(&path).expect("a config with github_repo must load");
+
+        assert_eq!(parsed.upgrade.check_interval_hours, 1);
+        assert_eq!(parsed.upgrade.staged_rollout_hours, 1);
+    }
 
     #[test]
     fn test_default_config_has_cache_capacity() {
