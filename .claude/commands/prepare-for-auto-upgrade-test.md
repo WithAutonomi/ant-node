@@ -120,21 +120,38 @@ Follow these steps:
 - For each version Phase 1 skipped, delete the local `upgrade-test-<version>` branch and the local
   `rehearsal/v<version>` tag if they exist.
 - For each version Phase 1 skipped because its `rehearsal/v<version>` tag exists on
-  `GITLAB_REMOTE`, check that no pipeline for that tag is still running
-  (`glab ci list --ref rehearsal/v<version>`), then ask me whether to delete the tag. Once I agree,
-  try `git push GITLAB_REMOTE --delete refs/tags/rehearsal/v<version>` first. Tags on this project
-  are protected, so GitLab may refuse that. If it does, delete the tag through the GitLab API
-  instead, with the tag name URL-encoded (`/` becomes `%2F`):
+  `GITLAB_REMOTE`, apply the remote tag rule below. Never delete a remote tag the rule keeps.
 
-  ```
-  glab api --method DELETE "projects/autonomi%2Fant-node/repository/tags/rehearsal%2Fv<version>"
-  ```
+For each step, check if the artifact exists before attempting deletion. Report what was cleaned up,
+and report every remote tag the rule kept, with the reason.
 
-For each step, check if the artifact exists before attempting deletion. Report what was cleaned up.
+**The remote tag rule.** A remote rehearsal tag is what marks its version as used until the
+version's manifest is published. Deleting the tag while the manifest is missing would let a later
+run pick the same version, and a retried or late pipeline could then publish a stale manifest at
+the key that run's test nodes read. So a remote tag `rehearsal/v<version>` may be deleted only when
+all of these hold:
+
+- `https://downloads.autonomi.com/staging/ant-node/<version>/manifest.json` returns `200`;
+- `https://autonomi-releases.lon1.digitaloceanspaces.com/staging/ant-node/<version>/manifest.json`
+  returns `200`;
+- no pipeline for the tag is running or pending (`glab ci list --ref rehearsal/v<version>`).
+
+Once the manifest is published on both origins, it marks the version as used by itself, permanently,
+so the tag is no longer needed. In every other case (the manifest is missing on either origin, an
+origin cannot be reached, or a pipeline is still active) keep the tag. A tag kept this way is
+intended: its version simply stays used, and the next run moves past it.
+
+When the rule allows deletion, ask me first. Once I agree, try
+`git push GITLAB_REMOTE --delete refs/tags/rehearsal/v<version>`. Tags on this project are
+protected, so GitLab may refuse that. If it does, delete the tag through the GitLab API instead,
+with the tag name URL-encoded (`/` becomes `%2F`):
+
+```
+glab api --method DELETE "projects/autonomi%2Fant-node/repository/tags/rehearsal%2Fv<version>"
+```
 
 Objects that earlier runs wrote under `staging/ant-node/<version>/` in the buckets are left alone.
-Do not try to delete them. Deleting a skipped version's tag does not make that version usable
-again: its manifest stays published, so Phase 1 will keep skipping it.
+Do not try to delete them: a published manifest is what keeps its version from being reused.
 
 # Phase 3: Preparing the Current Branch
 
@@ -225,7 +242,10 @@ After pushing, print a reminder, with every placeholder filled in:
   - remove the temporary commit from the branch under test (and force push it to the remote chosen
     in Phase 3, if the branch is to be kept);
   - delete the local `DUMMY_BRANCH` branch;
-  - delete `TAG_NAME` locally and on `GITLAB_REMOTE`, falling back to the `glab api` call from
-    Phase 2 if GitLab refuses the push.
+  - delete the local `TAG_NAME` tag;
+  - delete `TAG_NAME` on `GITLAB_REMOTE` only if the remote tag rule from Phase 2 allows it, that
+    is, only once the dummy release's manifest returns `200` on both origins and no pipeline for
+    the tag is running or pending. Otherwise leave the tag in place: it is what stops a later run
+    from reusing `DUMMY_VERSION`;
   - The dummy release stays published under `staging/ant-node/DUMMY_VERSION/`, so the next test
     will move on to the next patch number. That is intended.
