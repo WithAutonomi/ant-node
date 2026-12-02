@@ -24,7 +24,9 @@ dummy release is published by a **rehearsal tag**, and the test build is pointed
 own manifest. Using the current version `0.24.0` as the example, a test goes like this:
 
 1. The dummy version is the current `Cargo.toml` version with 10 added to the patch number:
-   `0.24.10`. It is a plain final version, with no `-beta` suffix.
+   `0.24.10`. It is a plain final version, with no `-beta` suffix. If an earlier test already
+   published `0.24.10`, the next unused patch is taken instead (`0.24.11`, and so on), because a
+   dummy version is never reused (see Phase 1).
 2. A temporary commit on the branch under test compresses the upgrade timings. It also changes
    `MANIFEST_KEY` in `src/upgrade/sources.rs` from `ant-node/manifest.json` to
    `staging/ant-node/0.24.10/manifest.json`. The two base URLs in `SOURCES` are not changed.
@@ -49,48 +51,80 @@ We need to derive all test parameters from the current `Cargo.toml` version and 
 
 Follow these steps:
 - Read the current version from `Cargo.toml` (the `version` field under `[package]`).
-- Create a `DUMMY_VERSION` parameter by adding 10 to the current PATCH component. There is no
-  suffix. For example, if the current version is `0.24.0`, the dummy version is `0.24.10`.
-- Create a `TAG_NAME` parameter: `rehearsal/v<DUMMY_VERSION>`. For example: `rehearsal/v0.24.10`.
-- Create a `DUMMY_BRANCH` parameter: `upgrade-test-<DUMMY_VERSION>`. For example:
-  `upgrade-test-0.24.10`. This branch is local only and is never pushed.
-- Create a `MANIFEST_KEY` parameter: `staging/ant-node/<DUMMY_VERSION>/manifest.json`. For example:
-  `staging/ant-node/0.24.10/manifest.json`.
 - Create a `GITLAB_REMOTE` parameter: the name of the git remote whose URL points at `gitlab.com`
   and `autonomi/ant-node`. Remote names differ between checkouts, so find it with `git remote -v`
   and match on the URL, not the name. Accept both HTTPS and SSH forms (for example
   `https://gitlab.com/autonomi/ant-node.git` and `git@gitlab.com:autonomi/ant-node.git`), with or
   without the `.git` suffix. If no remote matches, stop and tell me; do not guess.
+- Create a `DUMMY_VERSION` parameter. Start from the current version with 10 added to the PATCH
+  component, with no suffix: for `0.24.0` the first candidate is `0.24.10`. Then make sure the
+  candidate has never been used, as described below. If it has, add 1 to its PATCH component
+  (`0.24.11`, then `0.24.12`, ...) and check again, until you reach one that is unused.
+- Create a `TAG_NAME` parameter: `rehearsal/v<DUMMY_VERSION>`. For example: `rehearsal/v0.24.10`.
+- Create a `DUMMY_BRANCH` parameter: `upgrade-test-<DUMMY_VERSION>`. For example:
+  `upgrade-test-0.24.10`. This branch is local only and is never pushed.
+- Create a `MANIFEST_KEY` parameter: `staging/ant-node/<DUMMY_VERSION>/manifest.json`. For example:
+  `staging/ant-node/0.24.10/manifest.json`.
+
+**A dummy version is never reused.** The test build is deployed in Phase 3, before the rehearsal
+tag is pushed in Phase 4. If a manifest from an earlier run already sits at `MANIFEST_KEY`, the test
+nodes upgrade to that earlier, already-signed binary as soon as they start. When the new rehearsal
+later overwrites it, those nodes already report `DUMMY_VERSION` and never install the new binary, so
+the test would exercise the previous build instead of the branch under test. Deleting the git tag
+does not help: it removes neither the manifest nor the artifacts from the buckets.
+
+A candidate version is **used** if any of these is true:
+- `curl -s -o /dev/null -w '%{http_code}\n' https://downloads.autonomi.com/staging/ant-node/<candidate>/manifest.json`
+  prints `200`;
+- `curl -s -o /dev/null -w '%{http_code}\n' https://autonomi-releases.lon1.digitaloceanspaces.com/staging/ant-node/<candidate>/manifest.json`
+  prints `200`;
+- the tag `rehearsal/v<candidate>` exists on `GITLAB_REMOTE`
+  (`git ls-remote --tags GITLAB_REMOTE refs/tags/rehearsal/v<candidate>` prints anything). Its
+  pipeline may still be running, or may have failed part-way, and could publish the manifest
+  later.
+
+A candidate is **unused** only when the primary returns `404`, Spaces returns `403` (what each
+origin returns for a missing object) and the tag does not exist on `GITLAB_REMOTE`. If either origin
+returns anything else, or cannot be reached, stop and tell me rather than guessing.
 
 Do not add a numeric suffix to the dummy version the way earlier rehearsal tags did
 (`rehearsal/v0.24.0-1` and so on). The suffix would become part of the release version, and the
-dummy binary would not report it, so every test node would refuse the upgrade.
+dummy binary would not report it, so every test node would refuse the upgrade. Moving to the next
+patch number is the only way to get a fresh version.
 
-Print the values you have obtained for these parameters and prompt me to verify them before
-proceeding to the next phase.
+Print the values you have obtained for these parameters, together with every candidate version you
+skipped and why, and prompt me to verify them before proceeding to the next phase.
 
 # Phase 2: Clear Previous Test Artifacts
 
 It's possible there was a previous test run that has not been cleaned up. We need to remove any
 artifacts from any previous test.
 
-Follow these steps for the current `DUMMY_BRANCH` / `TAG_NAME`:
+Phase 1 guarantees that `TAG_NAME` does not exist on `GITLAB_REMOTE` and that nothing is published
+at `MANIFEST_KEY`. What can remain are local leftovers for `DUMMY_VERSION`, and remote tags for the
+versions Phase 1 skipped.
+
+Follow these steps:
 - If a `DUMMY_BRANCH` branch exists locally, delete it.
 - If a `TAG_NAME` tag exists locally, delete it.
-- If a `TAG_NAME` tag exists on `GITLAB_REMOTE` (check with
-  `git ls-remote --tags GITLAB_REMOTE refs/tags/TAG_NAME`), ask me before deleting it. Once I
-  agree, try `git push GITLAB_REMOTE --delete refs/tags/TAG_NAME` first. Tags on this project are
-  protected, so GitLab may refuse that. If it does, delete the tag through the GitLab API instead,
-  with the tag name URL-encoded (`/` becomes `%2F`):
+- For each version Phase 1 skipped, delete the local `upgrade-test-<version>` branch and the local
+  `rehearsal/v<version>` tag if they exist.
+- For each version Phase 1 skipped because its `rehearsal/v<version>` tag exists on
+  `GITLAB_REMOTE`, check that no pipeline for that tag is still running
+  (`glab ci list --ref rehearsal/v<version>`), then ask me whether to delete the tag. Once I agree,
+  try `git push GITLAB_REMOTE --delete refs/tags/rehearsal/v<version>` first. Tags on this project
+  are protected, so GitLab may refuse that. If it does, delete the tag through the GitLab API
+  instead, with the tag name URL-encoded (`/` becomes `%2F`):
 
   ```
-  glab api --method DELETE "projects/autonomi%2Fant-node/repository/tags/rehearsal%2Fv<DUMMY_VERSION>"
+  glab api --method DELETE "projects/autonomi%2Fant-node/repository/tags/rehearsal%2Fv<version>"
   ```
 
 For each step, check if the artifact exists before attempting deletion. Report what was cleaned up.
 
-Objects that a previous run already wrote under `staging/ant-node/<DUMMY_VERSION>/` in the buckets
-are left alone. Do not try to delete them: a new rehearsal with the same tag overwrites them.
+Objects that earlier runs wrote under `staging/ant-node/<version>/` in the buckets are left alone.
+Do not try to delete them. Deleting a skipped version's tag does not make that version usable
+again: its manifest stays published, so Phase 1 will keep skipping it.
 
 # Phase 3: Preparing the Current Branch
 
@@ -183,3 +217,5 @@ After pushing, print a reminder, with every placeholder filled in:
   - delete the local `DUMMY_BRANCH` branch;
   - delete `TAG_NAME` locally and on `GITLAB_REMOTE`, falling back to the `glab api` call from
     Phase 2 if GitLab refuses the push.
+  - The dummy release stays published under `staging/ant-node/DUMMY_VERSION/`, so the next test
+    will move on to the next patch number. That is intended.
