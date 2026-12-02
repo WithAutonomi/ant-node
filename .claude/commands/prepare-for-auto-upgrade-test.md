@@ -78,14 +78,24 @@ A candidate version is **used** if any of these is true:
   prints `200`;
 - `curl -s -o /dev/null -w '%{http_code}\n' https://autonomi-releases.lon1.digitaloceanspaces.com/staging/ant-node/<candidate>/manifest.json`
   prints `200`;
-- the tag `rehearsal/v<candidate>` exists on `GITLAB_REMOTE`
-  (`git ls-remote --tags GITLAB_REMOTE refs/tags/rehearsal/v<candidate>` prints anything). Its
-  pipeline may still be running, or may have failed part-way, and could publish the manifest
-  later.
+- the tag `rehearsal/v<candidate>` exists on `GITLAB_REMOTE`. Its pipeline may still be running,
+  or may have failed part-way, and could publish the manifest later.
+
+Check the tag with `--exit-code`, and look at the exit status, not at whether anything was printed:
+
+```
+git ls-remote --exit-code --tags GITLAB_REMOTE refs/tags/rehearsal/v<candidate>; echo "exit=$?"
+```
+
+- exit `0`: the tag exists, so the candidate is used;
+- exit `2`: the lookup succeeded and the tag does not exist;
+- any other exit status: the lookup itself failed (authentication, network, a wrong remote). An
+  empty result from a failed lookup proves nothing. Stop and ask me to fix access to
+  `GITLAB_REMOTE`, then check again. Do not pick a version until the lookup succeeds.
 
 A candidate is **unused** only when the primary returns `404`, Spaces returns `403` (what each
-origin returns for a missing object) and the tag does not exist on `GITLAB_REMOTE`. If either origin
-returns anything else, or cannot be reached, stop and tell me rather than guessing.
+origin returns for a missing object) and the tag lookup exits with `2`. If either origin returns
+anything else, or cannot be reached, stop and tell me rather than guessing.
 
 Do not add a numeric suffix to the dummy version the way earlier rehearsal tags did
 (`rehearsal/v0.24.0-1` and so on). The suffix would become part of the release version, and the
