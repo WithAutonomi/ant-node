@@ -1820,8 +1820,8 @@ impl TestNetwork {
         // Also warm existing nodes' DHTs so they discover the new peer.
         // Without this, existing nodes may not include the new node in
         // close-group calculations and won't generate replica hints for it.
-        for i in 0..index {
-            if let Some(ref p2p) = self.nodes[i].p2p_node {
+        for node in self.nodes.iter().take(index) {
+            if let Some(ref p2p) = node.p2p_node {
                 for _ in 0..DHT_WARMUP_QUERIES {
                     let mut addr = [0u8; 32];
                     rand::Rng::fill(&mut rand::thread_rng(), &mut addr);

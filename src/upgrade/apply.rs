@@ -641,9 +641,8 @@ impl AutoApplyUpgrader {
                 .by_index(i)
                 .map_err(|e| Error::Upgrade(format!("Failed to read zip entry: {e}")))?;
 
-            let path = match entry.enclosed_name() {
-                Some(p) => p.clone(),
-                None => continue,
+            let Some(path) = entry.enclosed_name() else {
+                continue;
             };
 
             if let Some(name) = path.file_name() {

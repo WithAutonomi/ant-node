@@ -270,7 +270,7 @@ mod tests {
             for body in [
                 ChunkMessageBody::QuoteResponse(ChunkQuoteResponse::Error(error.clone())),
                 ChunkMessageBody::MerkleCandidateQuoteResponse(
-                    MerkleCandidateQuoteResponse::Error(error.clone()),
+                    MerkleCandidateQuoteResponse::Error(error),
                 ),
             ] {
                 let original = ChunkMessage {

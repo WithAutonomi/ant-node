@@ -9771,12 +9771,9 @@ pub struct MonetizedPinEvent {
 fn cooldown_allows_audit(map: &mut HashMap<PeerId, Instant>, peer: &PeerId, now: Instant) -> bool {
     let cooldown = Duration::from_secs(config::AUDIT_ON_GOSSIP_COOLDOWN_SECS);
     let known = match map.get(peer) {
-        Some(&last) => {
-            if now.saturating_duration_since(last) < cooldown {
-                return false;
-            }
-            true
-        }
+        // Audited within the window: refuse, and leave the stamp as it is.
+        Some(&last) if now.saturating_duration_since(last) < cooldown => return false,
+        Some(_) => true,
         None => false,
     };
     // Bound the map under churn like its siblings (drop the oldest stamp) before
