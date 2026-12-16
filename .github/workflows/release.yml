@@ -1,9 +1,20 @@
 name: Release
 
+# Three ways in:
+#
+# * a `v*` tag is a release: build, sign, publish the crate, upload to R2 and
+#   the Spaces mirror, and create the GitHub release last;
+# * a `rehearsal/v*` tag is a rehearsal: build, sign, and upload only under
+#   `staging/ant-node/<version>/`, with no crate, no stable pointer, no shared
+#   manifest and no GitHub release. The branch it is pushed on bumps
+#   `Cargo.toml` to the version in the tag;
+# * a dispatch with `dry_run` builds and signs, verifies the crate, and
+#   publishes nothing anywhere.
 on:
   push:
     tags:
       - 'v*'
+      - 'rehearsal/v*'
   workflow_dispatch:
     inputs:
       version:
@@ -29,6 +40,9 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       version_number: ${{ steps.version.outputs.version_number }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      # `release`, `rehearsal` or `dry_run`; every later job decides from it.
+      mode: ${{ steps.version.outputs.mode }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,10 +53,27 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             VERSION="${{ github.event.inputs.version }}"
+            # Accept the version with or without its leading `v`.
+            VERSION="v${VERSION#v}"
+            TAG="$VERSION"
+            if [[ "${{ github.event.inputs.dry_run }}" == "true" ]]; then
+              MODE=dry_run
+            else
+              MODE=release
+            fi
           else
-            VERSION="${GITHUB_REF#refs/tags/}"
+            TAG="${GITHUB_REF#refs/tags/}"
+            if [[ "$TAG" == rehearsal/v* ]]; then
+              VERSION="${TAG#rehearsal/}"
+              MODE=rehearsal
+            else
+              VERSION="$TAG"
+              MODE=release
+            fi
           fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "mode=$MODE" >> $GITHUB_OUTPUT
 
           VERSION_NUMBER="${VERSION#v}"
           echo "version_number=$VERSION_NUMBER" >> $GITHUB_OUTPUT
@@ -53,7 +84,7 @@ jobs:
             echo "is_prerelease=false" >> $GITHUB_OUTPUT
           fi
 
-          echo "Version: $VERSION (number: $VERSION_NUMBER)"
+          echo "Version: $VERSION (number: $VERSION_NUMBER), tag: $TAG, mode: $MODE"
 
       - name: Validate version format
         run: |
@@ -259,11 +290,25 @@ jobs:
           sm_client_cert_b64: ${{ steps.prepare_cert.outputs.sm_client_cert_b64 }}
           sm_client_cert_password: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
 
+      # `smctl healthcheck` prints part of the API key and of the client
+      # certificate's password, and GitHub's masking does not catch a part of a
+      # secret. These logs are public (V2-2062), so its output is thrown away,
+      # whether it passes or fails, and only its exit code is used. To see what
+      # it says, run it by hand with the same credentials.
       - name: Verify smctl installation
         shell: pwsh
         run: |
           smctl -v
-          smctl healthcheck
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "smctl -v failed with exit code $LASTEXITCODE"
+            exit 1
+          }
+          $null = smctl healthcheck 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "smctl healthcheck failed with exit code $LASTEXITCODE. Its output is not shown because it includes parts of the credentials."
+            exit 1
+          }
+          Write-Host "smctl healthcheck passed"
 
       - name: Sign ant-node.exe
         shell: pwsh
@@ -315,7 +360,19 @@ jobs:
     name: Sign Releases
     needs: [build, sign-windows]
     runs-on: ubuntu-latest
+    outputs:
+      platforms: ${{ steps.platforms.outputs.platforms }}
+    env:
+      # ant-keygen 0.1.2 (INFRA-625), fetched through downloads.autonomi.com
+      # and refused unless its SHA-256 matches. GitLab's pipeline pins the same
+      # archive by the same hash.
+      ANT_KEYGEN_VERSION: "0.1.2"
+      ANT_KEYGEN_SHA256_LINUX_X64: "1ce8f2c8869b39f9262d8e146341774c1242b28ee8bd2c2e0ba439a3c1401cdb"
     steps:
+      # For sign/release-signing-key.pub, which every signature is verified
+      # against.
+      - uses: actions/checkout@v4
+
       - name: Download build artifacts (excluding signed)
         uses: actions/download-artifact@v4
         with:
@@ -339,11 +396,19 @@ jobs:
 
       - name: Download ant-keygen
         run: |
-          gh release download --repo WithAutonomi/ant-keygen --pattern 'ant-keygen-linux-x64.tar.gz' --dir /tmp
-          tar -xzf /tmp/ant-keygen-linux-x64.tar.gz -C /tmp
+          set -euo pipefail
+          archive=ant-keygen-linux-x64.tar.gz
+          curl -fsSL --retry 5 --retry-delay 5 \
+            "https://downloads.autonomi.com/ant-keygen/${ANT_KEYGEN_VERSION}/${archive}" \
+            -o "/tmp/${archive}"
+          actual="$(sha256sum "/tmp/${archive}" | cut -d' ' -f1)"
+          if [ "$actual" != "$ANT_KEYGEN_SHA256_LINUX_X64" ]; then
+            echo "::error::ant-keygen ${ANT_KEYGEN_VERSION} SHA-256 mismatch: expected ${ANT_KEYGEN_SHA256_LINUX_X64}, got ${actual}"
+            exit 1
+          fi
+          tar -xzf "/tmp/${archive}" -C /tmp
           chmod +x /tmp/ant-keygen
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          /tmp/ant-keygen --version
 
       - name: Decode signing key
         run: |
@@ -352,6 +417,7 @@ jobs:
 
       - name: Sign all release files
         run: |
+          set -euo pipefail
           for file in artifacts/ant-node-cli-*.tar.gz artifacts/ant-node-cli-*.zip; do
             if [ -f "$file" ]; then
               echo "Signing $file..."
@@ -366,11 +432,60 @@ jobs:
         if: always()
         run: rm -f /tmp/signing-key.secret
 
+      # Every signature must verify against the key the release notes tell
+      # people to use. A unit test (test_published_key_file_matches_embedded_key)
+      # holds that file equal to the key nodes enforce for upgrades, so this
+      # also proves running nodes will accept these archives.
+      - name: Verify signatures
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(artifacts/ant-node-cli-*.tar.gz artifacts/ant-node-cli-*.zip)
+          if [ "${#archives[@]}" -ne 5 ]; then
+            echo "::error::expected 5 release archives, found ${#archives[@]}"
+            exit 1
+          fi
+          for file in "${archives[@]}"; do
+            if ! /tmp/ant-keygen verify \
+              --key sign/release-signing-key.pub \
+              --input "$file" \
+              --signature "${file}.sig"; then
+              echo "::error::${file}.sig does not verify against sign/release-signing-key.pub"
+              exit 1
+            fi
+            echo "verified $file"
+          done
+          cp sign/release-signing-key.pub artifacts/
+
       - name: Generate checksums
         run: |
+          set -euo pipefail
           cd artifacts
-          sha256sum ant-node-cli-* 2>/dev/null > SHA256SUMS.txt || true
+          sha256sum ant-node-cli-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      # The `platform=filename` map the upload script needs, from the archives
+      # actually present.
+      - name: List platforms
+        id: platforms
+        run: |
+          set -euo pipefail
+          platforms=""
+          for platform in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64; do
+            case "$platform" in
+              windows-*) name="ant-node-cli-$platform.zip" ;;
+              *)         name="ant-node-cli-$platform.tar.gz" ;;
+            esac
+            if [ -f "artifacts/$name" ]; then
+              platforms="${platforms:+$platforms,}$platform=$name"
+            else
+              echo "::error::no $name"
+              exit 1
+            fi
+          done
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+          echo "$platforms"
+          ls -la artifacts/
 
       - name: Upload signed artifacts
         uses: actions/upload-artifact@v4
@@ -380,12 +495,14 @@ jobs:
             artifacts/*
           retention-days: 1
 
+  # Nothing for a pre-release or a rehearsal. A dry run still runs the job, but
+  # only `cargo publish --dry-run`: dry runs must exercise registry dependency
+  # resolution and package verification.
   publish-crate:
     name: Publish to crates.io
-    needs: [validate]
+    needs: [validate, sign]
     runs-on: ubuntu-latest
-    # Dry runs must exercise registry dependency resolution and package verification.
-    if: needs.validate.outputs.is_prerelease != 'true'
+    if: needs.validate.outputs.is_prerelease != 'true' && needs.validate.outputs.mode != 'rehearsal'
     steps:
       - uses: actions/checkout@v4
 
@@ -398,15 +515,103 @@ jobs:
         run: cargo publish --dry-run --allow-dirty
 
       - name: Publish to crates.io
-        if: github.event.inputs.dry_run != 'true'
+        if: needs.validate.outputs.mode == 'release'
         run: cargo publish --no-verify --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
 
+  # Everything `sign` produced goes to R2 and the Spaces mirror under
+  # `<prefix>ant-node/<version>/`, with its per-version manifest, through the
+  # same script GitLab's pipeline uses. For a full release it also moves the
+  # stable `ant-node/manifest.json` and this product's entry in the shared
+  # `manifest.json`; a pre-release moves neither, and a rehearsal writes only
+  # under `staging/`. The script skips the GitLab Release on its own when
+  # GITHUB_ACTIONS is true. A dry run skips this job.
+  upload:
+    name: Upload to R2 and Spaces
+    needs: [validate, sign, publish-crate]
+    if: ${{ always() && !cancelled() && needs.validate.result == 'success' && needs.sign.result == 'success' && (needs.publish-crate.result == 'success' || needs.publish-crate.result == 'skipped') && needs.validate.outputs.mode != 'dry_run' }}
+    runs-on: ubuntu-latest
+    # Two uploads of this repository never overlap, as `resource_group:
+    # release-publish` does on GitLab.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    env:
+      # autonomi/ci-templates at the merge of INFRA-967.
+      CI_TEMPLATES_SHA: 3d735703631008e1ff874e7f796412d7513e10f1
+      RELEASE_UPLOAD_SHA256: c5ac1b74a305d0bd1bf593b32d184826395242ef483b642c5de3bd7d636e5d9f
+      # As in the ci-templates image.
+      AWSCLI_VERSION: 2.41.0
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch release_upload.py
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 5 \
+            "https://gitlab.com/autonomi/ci-templates/-/raw/${CI_TEMPLATES_SHA}/scripts/release_upload.py" \
+            -o "$RUNNER_TEMP/release_upload.py"
+          actual="$(sha256sum "$RUNNER_TEMP/release_upload.py" | cut -d' ' -f1)"
+          if [ "$actual" != "$RELEASE_UPLOAD_SHA256" ]; then
+            echo "::error::release_upload.py SHA-256 mismatch: expected ${RELEASE_UPLOAD_SHA256}, got ${actual}"
+            exit 1
+          fi
+
+      - name: Install AWS CLI ${{ env.AWSCLI_VERSION }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 \
+            "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWSCLI_VERSION}.zip" \
+            -o awscliv2.zip
+          unzip -q awscliv2.zip
+          sudo ./aws/install --update --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli
+          rm -rf awscliv2.zip aws
+          version="$(/usr/local/bin/aws --version)"
+          echo "$version"
+          case "$version" in
+            "aws-cli/${AWSCLI_VERSION} "*) ;;
+            *) echo "::error::expected aws-cli/${AWSCLI_VERSION}"; exit 1 ;;
+          esac
+
+      - name: Download signed artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-releases
+          path: release
+
+      - name: List upload files
+        run: ls -la release/
+
+      - name: Upload
+        env:
+          RELEASE_PRODUCT: ant-node
+          RELEASE_DIR: release
+          RELEASE_PLATFORMS: ${{ needs.sign.outputs.platforms }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version_number }}
+          RELEASE_SOURCE_REPO: https://github.com/WithAutonomi/ant-node
+          REHEARSAL: ${{ needs.validate.outputs.mode == 'rehearsal' && 'true' || 'false' }}
+          RELEASE_PREFIX: ${{ needs.validate.outputs.mode == 'rehearsal' && 'staging/' || '' }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          SPACES_ACCESS_KEY_ID: ${{ secrets.SPACES_ACCESS_KEY_ID }}
+          SPACES_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
+          SPACES_ENDPOINT: ${{ secrets.SPACES_ENDPOINT }}
+          SPACES_BUCKET: ${{ secrets.SPACES_BUCKET }}
+        run: python3 "$RUNNER_TEMP/release_upload.py"
+
+  # Last, because creating the GitHub release is what starts nodes on 0.24.x
+  # and earlier upgrading. Not for a dry run or a rehearsal.
   release:
     name: Create GitHub Release
-    needs: [validate, sign, publish-crate]
-    if: ${{ always() && !cancelled() && needs.validate.result == 'success' && needs.sign.result == 'success' && (needs.publish-crate.result == 'success' || needs.publish-crate.result == 'skipped') && github.event.inputs.dry_run != 'true' }}
+    needs: [validate, sign, upload]
+    if: ${{ always() && !cancelled() && needs.validate.result == 'success' && needs.sign.result == 'success' && needs.upload.result == 'success' && needs.validate.outputs.mode == 'release' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -456,8 +661,11 @@ jobs:
             ### Verification
 
             All downloads are signed with ML-DSA-65 (FIPS 204) post-quantum signatures.
-            Download `ant-keygen` from [WithAutonomi/ant-keygen](https://github.com/WithAutonomi/ant-keygen/releases)
-            and verify:
+            The public key is `release-signing-key.pub`, published at
+            `https://downloads.autonomi.com/ant-node/${{ needs.validate.outputs.version_number }}/release-signing-key.pub`;
+            it is the key running nodes verify upgrades against. Download `ant-keygen` from
+            `https://downloads.autonomi.com/ant-keygen/linux-x64` (or `linux-arm64`,
+            `macos-x64`, `macos-arm64`, `windows-x64`) and verify:
 
             ```bash
             ant-keygen verify --key release-signing-key.pub --input <file> --signature <file>.sig
@@ -471,7 +679,7 @@ jobs:
 
             ### Auto-Upgrade
 
-            ${{ needs.validate.outputs.is_prerelease == 'true' && 'This is a pre-release, so it is not installed by nodes on the default `stable` channel. Only `-beta.N` releases are installed automatically, and only by nodes started with `--upgrade-channel beta` (or `ANT_UPGRADE_CHANNEL=beta`). Release candidates (`-rc.N`) are not installed automatically on any channel.' || 'Running nodes automatically detect and upgrade to this version within a 24-hour staged rollout window.' }}
+            ${{ needs.validate.outputs.is_prerelease == 'true' && 'This is a pre-release, so it is not installed by nodes on the default `stable` channel. Only `-beta.N` releases are installed automatically, and only by nodes started with `--upgrade-channel beta` (or `ANT_UPGRADE_CHANNEL=beta`). Release candidates (`-rc.N`) are not installed automatically on any channel.' || 'Running nodes automatically detect and upgrade to this version within a 24-hour staged rollout window. From this release on, nodes take their upgrades from `downloads.autonomi.com`, with the DigitalOcean Spaces mirror as fallback, rather than from GitHub releases.' }}
           files: |
             release/ant-node-cli-*.tar.gz
             release/ant-node-cli-*.zip
