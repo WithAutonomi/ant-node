@@ -1,6 +1,6 @@
 # ADR-0031: Discover and download upgrades from release manifests on two fixed origins
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-30
 - **Decision owners:** Chris O'Neil
 - **Reviewers:** To be assigned at review
